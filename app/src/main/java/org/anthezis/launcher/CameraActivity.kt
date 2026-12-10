@@ -91,6 +91,10 @@ class CameraActivity : Activity() {
     private var effectIdx = 0
     private var levelOn = false
     private var cleanOn = false
+    private var stabOn = true
+    private var stabilizer: GyroStabilizer? = null
+    @Volatile private var sessionClosedAction: (() -> Unit)? = null
+    private lateinit var toolStab: TextView
     @Volatile private var cleanFrames: MutableList<ByteArray>? = null
     private var cleanProtect: android.graphics.RectF? = null
     @Volatile private var lastFaces: List<android.graphics.RectF> = emptyList()
@@ -206,13 +210,17 @@ class CameraActivity : Activity() {
         }
         toolFilter = tool("Filter") { effectIdx = (effectIdx + 1) % CameraFx.filterNames.size; paintTools(); applyFilterPreview() }
         toolLevel = tool("Level") { levelOn = !levelOn; paintTools(); updateLevelSensor() }
+        toolStab = tool("Stab") {
+            stabOn = !stabOn; paintTools()
+            Toast.makeText(this, if (stabOn) "Video stabilization on: the picture is cropped a little" else "Video stabilization off", Toast.LENGTH_SHORT).show()
+        }
         toolClean = tool("Clean") {
             cleanOn = !cleanOn; paintTools()
             if (cleanOn) Toast.makeText(this, "Clean: 5 shots over 2 s, people who move out of the frame disappear. Best on a tripod or a steady hand", Toast.LENGTH_LONG).show()
         }
         val tools = LinearLayout(this).apply {
             gravity = Gravity.CENTER
-            for (v in listOf(toolGrid, toolHdr, toolFilter, toolLevel, toolClean)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(3); marginEnd = dp(3) })
+            for (v in listOf(toolGrid, toolHdr, toolFilter, toolLevel, toolClean, toolStab)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(3); marginEnd = dp(3) })
         }
         // Pro mode: manual ISO, shutter speed and focus. It floats over the bottom of the viewfinder, so the controls below keep their place.
         proIsoText = label("ISO", 12f, 0xFFFFFFFF.toInt(), true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
@@ -456,6 +464,7 @@ class CameraActivity : Activity() {
                     session = s; updatePreview()
                 }
                 override fun onConfigureFailed(s: CameraCaptureSession) { toast("Camera preview failed") }
+                override fun onClosed(s: CameraCaptureSession) { sessionClosedAction?.let { sessionClosedAction = null; it() } }
             }, handler)
         } catch (_: Exception) { }
     }
@@ -505,7 +514,7 @@ class CameraActivity : Activity() {
 
     private fun updatePreview() {
         val cam = camera ?: return; val s = session ?: return; val ps = previewSurface ?: return
-        if (recording) return
+        if (recording || recorder != null) return
         try {
             val b = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(ps)
@@ -651,7 +660,10 @@ class CameraActivity : Activity() {
 
     private fun paintTools() {
         fun on(v: TextView, active: Boolean) { v.background = shape(if (active) p.accent else 0x33FFFFFF, 16); v.setTextColor(if (active) p.onAccent else 0xFFFFFFFF.toInt()) }
-        on(toolGrid, gridOn); on(toolHdr, hdrOn); on(toolFilter, effectIdx > 0); on(toolLevel, levelOn); on(toolClean, cleanOn)
+        on(toolGrid, gridOn); on(toolHdr, hdrOn); on(toolFilter, effectIdx > 0); on(toolLevel, levelOn); on(toolClean, cleanOn); on(toolStab, stabOn)
+        val vid = mode == 1
+        for (v in listOf(toolHdr, toolFilter, toolClean)) v.visibility = if (vid) View.GONE else View.VISIBLE
+        toolStab.visibility = if (vid) View.VISIBLE else View.GONE
         toolFilter.text = CameraFx.filterNames[effectIdx]
         gridView.visibility = if (gridOn) View.VISIBLE else View.GONE
     }
@@ -762,6 +774,7 @@ class CameraActivity : Activity() {
         proLabel.setTextColor(if (m == 2) p.accent else 0xFFFFFFFF.toInt())
         proBox.visibility = if (m == 2) View.VISIBLE else View.GONE
         if (m == 2) { proAuto = true; proFocusManual = false; syncProFromAuto() }
+        paintTools()
         paintPro(); updatePreview()
         shutterDisc.background = circle(if (m == 1) 0xFFE5484D.toInt() else 0xFFFFFFFF.toInt())
         if (m == 1 && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
@@ -842,9 +855,11 @@ class CameraActivity : Activity() {
     }
 
     private fun startVideo() {
-        val cam = camera ?: return; val ps = previewSurface ?: return
+        val cam = camera ?: return
         if (recorder != null) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) { requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2); return }
+        val sensors = getSystemService(android.hardware.SensorManager::class.java)
+        val useStab = stabOn && sensors.getDefaultSensor(android.hardware.Sensor.TYPE_GYROSCOPE) != null && tv.surfaceTexture != null && tv.width > 0 && previewSurface != null
         try {
             val map = chars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
             val vs = map.getOutputSizes(android.media.MediaRecorder::class.java).filter { it.width * 9 == it.height * 16 && it.width <= 1920 }.maxByOrNull { it.width } ?: Size(1280, 720)
@@ -857,43 +872,109 @@ class CameraActivity : Activity() {
             val fd = contentResolver.openFileDescriptor(uri, "w")
             if (fd == null) { try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}; recUri = null; return }
             videoFd = fd
+            // With gyro stabilisation the frames are drawn upright by us (portrait), without it the camera writes them sideways and a hint turns them.
             val rec = android.media.MediaRecorder(this).apply {
                 setAudioSource(android.media.MediaRecorder.AudioSource.MIC)
                 setVideoSource(android.media.MediaRecorder.VideoSource.SURFACE)
                 setOutputFormat(android.media.MediaRecorder.OutputFormat.MPEG_4)
                 setOutputFile(fd.fileDescriptor)
-                setVideoEncodingBitRate(14_000_000); setVideoFrameRate(30); setVideoSize(vs.width, vs.height)
+                setVideoEncodingBitRate(14_000_000); setVideoFrameRate(30)
+                if (useStab) setVideoSize(vs.height, vs.width) else { setVideoSize(vs.width, vs.height); setOrientationHint(chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90) }
                 setVideoEncoder(android.media.MediaRecorder.VideoEncoder.H264)
                 setAudioEncoder(android.media.MediaRecorder.AudioEncoder.AAC); setAudioEncodingBitRate(128_000); setAudioSamplingRate(44100)
-                setOrientationHint(chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90)
                 prepare()
             }
             recorder = rec
-            try { session?.close() } catch (_: Exception) {}
-            @Suppress("DEPRECATION")
-            cam.createCaptureSession(listOf(ps, rec.surface), object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(s: CameraCaptureSession) {
-                    // Stop was tapped, or the screen was left, while the session was still being set up.
-                    if (recorder !== rec || camera !== cam) { try { s.close() } catch (_: Exception) {}; return }
-                    session = s
-                    try {
-                        val b = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                            addTarget(ps); addTarget(rec.surface)
-                            set(CaptureRequest.CONTROL_AF_MODE, afMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO))
-                            cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
-                            stabilize(this, true, video = true)
-                        }
-                        s.setRepeatingRequest(b.build(), null, handler)
-                        rec.start(); recording = true
-                        runOnUiThread { shutterDisc.background = shape(0xFFE5484D.toInt(), 8); shutterDisc.scaleX = 0.6f; shutterDisc.scaleY = 0.6f }
-                    } catch (e: Exception) { toast("Video failed: ${e.message}"); finishRecording(true) }
-                }
-                override fun onConfigureFailed(s: CameraCaptureSession) { toast("Video failed"); finishRecording(true) }
-            }, handler)
+            if (useStab) startStabilized(cam, rec, vs.height, vs.width) else startDirect(cam, rec)
         } catch (e: Exception) {
             toast("Video failed: ${e.message}")
             finishRecording(true)
         }
+    }
+
+    /** The camera writes straight into the recorder (and the hardware stabilisation, if the camera has any, is used). */
+    private fun startDirect(cam: CameraDevice, rec: android.media.MediaRecorder) {
+        val ps = previewSurface ?: return
+        try { session?.close() } catch (_: Exception) {}
+        @Suppress("DEPRECATION")
+        cam.createCaptureSession(listOf(ps, rec.surface), object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(s: CameraCaptureSession) {
+                // Stop was tapped, or the screen was left, while the session was still being set up.
+                if (recorder !== rec || camera !== cam) { try { s.close() } catch (_: Exception) {}; return }
+                session = s
+                try {
+                    val b = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                        addTarget(ps); addTarget(rec.surface)
+                        set(CaptureRequest.CONTROL_AF_MODE, afMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO))
+                        cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
+                        stabilize(this, true, video = true)
+                    }
+                    s.setRepeatingRequest(b.build(), null, handler)
+                    rec.start(); recording = true
+                    runOnUiThread { shutterDisc.background = shape(0xFFE5484D.toInt(), 8); shutterDisc.scaleX = 0.6f; shutterDisc.scaleY = 0.6f }
+                } catch (e: Exception) { toast("Video failed: ${e.message}"); finishRecording(true) }
+            }
+            override fun onConfigureFailed(s: CameraCaptureSession) { toast("Video failed"); finishRecording(true) }
+        }, handler)
+    }
+
+    /** Gyro stabilisation: camera -> [GyroStabilizer] (OpenGL) -> recorder and viewfinder. */
+    private fun startStabilized(cam: CameraDevice, rec: android.media.MediaRecorder, recW: Int, recH: Int) {
+        val c = chars ?: return
+        val st = tv.surfaceTexture ?: return
+        val view = previewSurface ?: return
+        st.setDefaultBufferSize(tv.width, tv.height)
+        val focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 4.5f
+        val phys = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        val shortSide = phys?.let { minOf(it.width, it.height) }?.takeIf { it > 0f } ?: 3.6f
+        val kx = 2f * focal / shortSide * zoom
+        val sameClock = c.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) == CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+        val front = facing == CameraCharacteristics.LENS_FACING_FRONT
+        val so = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val build = {
+            val stab = GyroStabilizer(this, front, so, preview.width, preview.height, kx, kx * 0.75f, sameClock, view, tv.width, tv.height, rec.surface, recW, recH)
+            stabilizer = stab
+            stab.start({ camSurface ->
+                try {
+                    @Suppress("DEPRECATION")
+                    cam.createCaptureSession(listOf(camSurface), object : CameraCaptureSession.StateCallback() {
+                        override fun onConfigured(s: CameraCaptureSession) {
+                            if (recorder !== rec || camera !== cam) { try { s.close() } catch (_: Exception) {}; return }
+                            session = s
+                            try {
+                                val b = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                                    addTarget(camSurface)
+                                    set(CaptureRequest.CONTROL_AF_MODE, afMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO))
+                                    cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
+                                    stabilize(this, false)   // optical stabilisation only; the gyro does the rest
+                                }
+                                s.setRepeatingRequest(b.build(), null, handler)
+                                rec.start(); recording = true
+                                runOnUiThread { shutterDisc.background = shape(0xFFE5484D.toInt(), 8); shutterDisc.scaleX = 0.6f; shutterDisc.scaleY = 0.6f }
+                            } catch (e: Exception) { stabFailed(e.message) }
+                        }
+                        override fun onConfigureFailed(s: CameraCaptureSession) { stabFailed("camera session") }
+                    }, handler)
+                } catch (e: Exception) { stabFailed(e.message) }
+            }, { why -> stabFailed(why) })
+        }
+        sessionClosedAction = { build() }
+        val old = session; session = null
+        if (old == null) { val a = sessionClosedAction; sessionClosedAction = null; a?.invoke() }
+        else {
+            try { old.close() } catch (_: Exception) {}
+            // normally onClosed starts it; this is only for a camera that never reports the close
+            handler?.postDelayed({ val a = sessionClosedAction; sessionClosedAction = null; a?.invoke() }, 800)
+        }
+    }
+
+    /** The stabiliser could not start: give up this recording, and switch stabilisation off so the next one works the normal way. */
+    private fun stabFailed(why: String?) {
+        stabOn = false
+        runOnUiThread { paintTools() }
+        toast("Stabilization failed (${why ?: "unknown"}), try again without it")
+        // not on the stabiliser's own thread: finishing waits for that thread to shut down
+        handler?.post { finishRecording(true) } ?: finishRecording(true)
     }
 
     private fun stopVideo() = finishRecording(true)
@@ -903,6 +984,12 @@ class CameraActivity : Activity() {
         val rec = recorder
         val wasRecording = recording
         recording = false
+        // Gyro stabilisation: first stop the camera and the drawing, so nothing writes into the recorder while it is being finished.
+        stabilizer?.let { stab ->
+            try { session?.close() } catch (_: Exception) {}
+            session = null
+            stab.stop(); stabilizer = null
+        }
         var ok = wasRecording
         try { rec?.stop() } catch (_: Exception) { ok = false }
         try { rec?.release() } catch (_: Exception) {}

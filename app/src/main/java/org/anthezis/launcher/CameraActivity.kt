@@ -91,6 +91,8 @@ class CameraActivity : Activity() {
     private var effectIdx = 0
     private var levelOn = false
     private var cleanOn = false
+    private var wbIdx = 0
+    private lateinit var wbChip: TextView
     private var stabOn = true
     private var stabilizer: GyroStabilizer? = null
     @Volatile private var sessionClosedAction: (() -> Unit)? = null
@@ -218,6 +220,7 @@ class CameraActivity : Activity() {
             cleanOn = !cleanOn; paintTools()
             if (cleanOn) Toast.makeText(this, "Clean: 5 shots over 2 s, people who move out of the frame disappear. Best on a tripod or a steady hand", Toast.LENGTH_LONG).show()
         }
+        wbChip = tool("WB Auto") { wbIdx = (wbIdx + 1) % wbModes().size; paintWb(); updatePreview() }
         val tools = LinearLayout(this).apply {
             gravity = Gravity.CENTER
             for (v in listOf(toolGrid, toolHdr, toolFilter, toolLevel, toolClean, toolStab)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(3); marginEnd = dp(3) })
@@ -277,7 +280,7 @@ class CameraActivity : Activity() {
             setOnClickListener {
                 if (recording || recorder != null) return@setOnClickListener
                 facing = if (facing == CameraCharacteristics.LENS_FACING_BACK) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
-                zoom = 1f; paintZoom(); closeCamera(); tv.postDelayed({ openCamera() }, 150)
+                zoom = 1f; wbIdx = 0; paintZoom(); closeCamera(); tv.postDelayed({ openCamera() }, 150)
             }
         }
         val controls = FrameLayout(this).apply {
@@ -289,6 +292,7 @@ class CameraActivity : Activity() {
         val finder = FrameLayout(this).apply {
             addView(tv, FrameLayout.LayoutParams(-1, -1))
             addView(zoomPill, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(14) })
+            addView(wbChip, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply { topMargin = dp(10); marginStart = dp(10) })
             addView(proBox, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { bottomMargin = dp(64); marginStart = dp(10); marginEnd = dp(10) })
             addView(countdown, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
             addView(gridView, FrameLayout.LayoutParams(-1, -1))
@@ -307,7 +311,7 @@ class CameraActivity : Activity() {
             addView(controls, LinearLayout.LayoutParams(-1, dp(96)))
             addView(View(this@CameraActivity), LinearLayout.LayoutParams(-1, 0, 1f))
         })
-        paintFlash(); paintZoom(); paintTools(); paintPro()
+        paintFlash(); paintZoom(); paintTools(); paintPro(); paintWb()
         // Camera, plus read access to photos and videos so the thumbnail can show the latest one.
         val need = listOf(Manifest.permission.CAMERA, Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
             .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
@@ -433,7 +437,7 @@ class CameraActivity : Activity() {
                 } }, handler)
             }
             // The selfie viewfinder is mirrored like a mirror, the saved photo is not.
-            runOnUiThread { tv.scaleX = if (facing == CameraCharacteristics.LENS_FACING_FRONT) -1f else 1f; paintFlash(); paintPro() }
+            runOnUiThread { tv.scaleX = if (facing == CameraCharacteristics.LENS_FACING_FRONT) -1f else 1f; paintFlash(); paintPro(); paintWb() }
             manager.openCamera(id, object : CameraDevice.StateCallback() {
                 override fun onOpened(d: CameraDevice) {
                     if (myGen != gen) { d.close(); return }   // the screen was left while the camera was still opening
@@ -642,6 +646,31 @@ class CameraActivity : Activity() {
         }
     }
 
+    /** White balance presets the camera offers. Auto is chosen explicitly, and the others fix a colour cast, e.g. Bulb takes the yellow out of warm lamps. */
+    private fun wbModes(): List<Int> {
+        val avail = chars?.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)?.toList().orEmpty()
+        return listOf(CaptureRequest.CONTROL_AWB_MODE_AUTO, CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT, CaptureRequest.CONTROL_AWB_MODE_WARM_FLUORESCENT,
+            CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT, CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT, CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT,
+            CaptureRequest.CONTROL_AWB_MODE_SHADE).filter { it == CaptureRequest.CONTROL_AWB_MODE_AUTO || it in avail }
+    }
+
+    private fun awbMode(): Int = wbModes().getOrElse(wbIdx) { CaptureRequest.CONTROL_AWB_MODE_AUTO }
+
+    private fun paintWb() {
+        val m = awbMode()
+        wbChip.text = when (m) {
+            CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT -> "WB Bulb"
+            CaptureRequest.CONTROL_AWB_MODE_WARM_FLUORESCENT -> "WB Warm tube"
+            CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT -> "WB Tube"
+            CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT -> "WB Daylight"
+            CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT -> "WB Cloudy"
+            CaptureRequest.CONTROL_AWB_MODE_SHADE -> "WB Shade"
+            else -> "WB Auto"
+        }
+        wbChip.background = shape(if (m == CaptureRequest.CONTROL_AWB_MODE_AUTO) 0x66000000 else p.accent, 16)
+        wbChip.setTextColor(if (m == CaptureRequest.CONTROL_AWB_MODE_AUTO) 0xFFFFFFFF.toInt() else p.onAccent)
+    }
+
     /** The live filter is a colour matrix on the viewfinder itself (the camera's own effect modes are missing on many phones). */
     private fun applyFilterPreview() {
         val m = CameraFx.filterMatrix(effectIdx)
@@ -736,6 +765,7 @@ class CameraActivity : Activity() {
     /** Settings shared by the viewfinder and the photo: exposure compensation, HDR, filter, focus point and Pro manual exposure. */
     private fun applyCommon(b: CaptureRequest.Builder, still: Boolean) {
         val c = chars ?: return
+        b.set(CaptureRequest.CONTROL_AWB_MODE, awbMode())
         val mf = minFocus()
         if (mode == 2 && proFocusManual && mf > 0f) {
             b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
@@ -905,7 +935,7 @@ class CameraActivity : Activity() {
                 try {
                     val b = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                         addTarget(ps); addTarget(rec.surface)
-                        set(CaptureRequest.CONTROL_AF_MODE, afMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO))
+                        set(CaptureRequest.CONTROL_AF_MODE, afMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)); set(CaptureRequest.CONTROL_AWB_MODE, awbMode())
                         cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
                         stabilize(this, true, video = true)
                     }
@@ -944,7 +974,7 @@ class CameraActivity : Activity() {
                             try {
                                 val b = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                                     addTarget(camSurface)
-                                    set(CaptureRequest.CONTROL_AF_MODE, afMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO))
+                                    set(CaptureRequest.CONTROL_AF_MODE, afMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)); set(CaptureRequest.CONTROL_AWB_MODE, awbMode())
                                     cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
                                     stabilize(this, false)   // optical stabilisation only; the gyro does the rest
                                 }

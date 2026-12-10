@@ -2,6 +2,7 @@ package org.anthezis.launcher
 
 import android.Manifest
 import android.app.Activity
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -16,7 +17,10 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.media.ImageReader
 import android.os.Bundle
 import android.os.Handler
@@ -69,6 +73,12 @@ class CameraActivity : Activity() {
     private var videoFd: android.os.ParcelFileDescriptor? = null
     private var timerSec = 0            // self-timer: 0, 3 or 10 seconds
     private var previewSurface: Surface? = null
+    private var previewTexture: SurfaceTexture? = null
+    private var gen = 0                  // bumped on every close, so late callbacks of an old camera know they are stale
+    private var opening = false
+    private var afState: Int? = null
+    private var aeState: Int? = null
+    private var recUri: android.net.Uri? = null
     private lateinit var photoLabel: TextView
     private lateinit var videoLabel: TextView
     private lateinit var shutterDisc: View
@@ -123,7 +133,7 @@ class CameraActivity : Activity() {
         val flash = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
             addView(flashIcon, LinearLayout.LayoutParams(dp(40), dp(40))); addView(flashText)
-            setOnClickListener { flashMode = (flashMode + 1) % 3; paintFlash() }
+            setOnClickListener { if (hasFlash()) { flashMode = (flashMode + 1) % 3; paintFlash(); updatePreview() } }
         }
         val menu = ImageView(this).apply {
             setImageResource(R.drawable.ic_close); setColorFilter(0xFFFFFFFF.toInt()); setPadding(dp(10), dp(10), dp(10), dp(10))
@@ -216,8 +226,9 @@ class CameraActivity : Activity() {
             setImageResource(R.drawable.ic_flip); setColorFilter(0xFFFFFFFF.toInt()); setPadding(dp(14), dp(14), dp(14), dp(14))
             background = circle(0xFF262626.toInt()); contentDescription = "Switch camera"
             setOnClickListener {
+                if (recording || recorder != null) return@setOnClickListener
                 facing = if (facing == CameraCharacteristics.LENS_FACING_BACK) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
-                zoom = 1f; closeCamera(); openCamera()
+                zoom = 1f; paintZoom(); closeCamera(); tv.postDelayed({ openCamera() }, 150)
             }
         }
         val controls = FrameLayout(this).apply {
@@ -254,8 +265,9 @@ class CameraActivity : Activity() {
     }
 
     private fun paintFlash() {
-        flashText.text = listOf("Off", "Auto", "On")[flashMode]
-        flashIcon.setColorFilter(if (flashMode == 0) 0xFFAAAAAA.toInt() else p.accent)
+        val has = chars == null || hasFlash()
+        flashText.text = if (has) listOf("Off", "Auto", "On")[flashMode] else "—"
+        flashIcon.setColorFilter(if (!has || flashMode == 0) 0xFFAAAAAA.toInt() else p.accent)
     }
 
     private fun paintZoom() {
@@ -291,11 +303,13 @@ class CameraActivity : Activity() {
         super.onResume()
         thread = HandlerThread("aos-camera").also { it.start(); handler = Handler(it.looper) }
         if (tv.isAvailable) openCamera()
+        showLastThumb()
         val sm = getSystemService(android.hardware.SensorManager::class.java)
         sm.getDefaultSensor(android.hardware.Sensor.TYPE_GYROSCOPE)?.let { sm.registerListener(gyro, it, android.hardware.SensorManager.SENSOR_DELAY_GAME) }
     }
 
     override fun onPause() {
+        if (recorder != null) finishRecording(false)
         getSystemService(android.hardware.SensorManager::class.java).unregisterListener(gyro)
         closeCamera()
         thread?.quitSafely(); thread = null; handler = null
@@ -303,19 +317,51 @@ class CameraActivity : Activity() {
     }
 
     private fun closeCamera() {
+        gen++; opening = false
         try { session?.close() } catch (_: Exception) {}
         try { camera?.close() } catch (_: Exception) {}
-        reader?.close()
-        session = null; camera = null; reader = null
+        try { reader?.close() } catch (_: Exception) {}
+        try { previewSurface?.release() } catch (_: Exception) {}
+        session = null; camera = null; reader = null; previewSurface = null; previewTexture = null
+        afState = null; aeState = null; focusRect = null
     }
 
+    private fun hasFlash() = chars?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+
+    /** Only ever asks for AE / AF modes the camera lists: front cameras have no flash and are often fixed-focus, and a request with an unsupported mode is dropped. */
+    private fun aeMode(want: Int): Int =
+        if (want == CaptureRequest.CONTROL_AE_MODE_ON || chars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)?.contains(want) == true) want
+        else CaptureRequest.CONTROL_AE_MODE_ON
+
+    private fun stillAeMode() = aeMode(if (!hasFlash()) CaptureRequest.CONTROL_AE_MODE_ON else when (flashMode) {
+        2 -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+        1 -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
+        else -> CaptureRequest.CONTROL_AE_MODE_ON })
+
+    private fun previewAeMode() = aeMode(if (hasFlash() && flashMode == 1) CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH else CaptureRequest.CONTROL_AE_MODE_ON)
+
+    private fun afMode(want: Int): Int {
+        val avail = chars?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.toList().orEmpty()
+        return when {
+            want in avail -> want
+            CaptureRequest.CONTROL_AF_MODE_AUTO in avail -> CaptureRequest.CONTROL_AF_MODE_AUTO
+            else -> CaptureRequest.CONTROL_AF_MODE_OFF
+        }
+    }
+
+    private fun toast(t: String) = runOnUiThread { Toast.makeText(this, t, Toast.LENGTH_SHORT).show() }
+
     private fun openCamera() {
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED || camera != null || handler == null) return
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED || camera != null || opening || handler == null) return
+        opening = true
+        val myGen = gen
         try {
             val id = manager.cameraIdList.firstOrNull { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == facing }
-                ?: manager.cameraIdList.firstOrNull() ?: return
-            val c = manager.getCameraCharacteristics(id); chars = c
-            val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
+                ?: manager.cameraIdList.firstOrNull()
+            val c = id?.let { manager.getCameraCharacteristics(it) }
+            val map = c?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            if (id == null || c == null || map == null) { opening = false; toast("Camera unavailable"); return }
+            chars = c
             preview = map.getOutputSizes(SurfaceTexture::class.java).filter { it.width * 3 == it.height * 4 && it.width <= 1920 }.maxByOrNull { it.width } ?: Size(1280, 960)
             // Full-resolution 4:3 stills (the sharpest the sensor offers up to ~32 MP); 4:3 matches the viewfinder.
             val jpeg = map.getOutputSizes(ImageFormat.JPEG).filter { it.width * 3 == it.height * 4 && it.width <= 6600 }.maxByOrNull { it.width } ?: Size(1280, 960)
@@ -324,26 +370,40 @@ class CameraActivity : Activity() {
                     val buf = img.planes[0].buffer; val bytes = ByteArray(buf.remaining()); buf.get(bytes); save(bytes)
                 } }, handler)
             }
+            // The selfie viewfinder is mirrored like a mirror, the saved photo is not.
+            runOnUiThread { tv.scaleX = if (facing == CameraCharacteristics.LENS_FACING_FRONT) -1f else 1f; paintFlash(); paintPro() }
             manager.openCamera(id, object : CameraDevice.StateCallback() {
-                override fun onOpened(d: CameraDevice) { camera = d; startPreview() }
-                override fun onDisconnected(d: CameraDevice) { d.close(); camera = null }
-                override fun onError(d: CameraDevice, e: Int) { d.close(); camera = null }
+                override fun onOpened(d: CameraDevice) {
+                    if (myGen != gen) { d.close(); return }   // the screen was left while the camera was still opening
+                    opening = false; camera = d; startPreview()
+                }
+                override fun onDisconnected(d: CameraDevice) { d.close(); if (myGen == gen) { camera = null; opening = false } }
+                override fun onError(d: CameraDevice, e: Int) {
+                    d.close(); if (myGen == gen) { camera = null; opening = false; toast("Camera error $e") }
+                }
             }, handler)
-        } catch (e: CameraAccessException) { Toast.makeText(this, "Camera unavailable", Toast.LENGTH_SHORT).show() }
-        catch (_: SecurityException) { }
+        } catch (e: Exception) { opening = false; toast("Camera unavailable") }
     }
 
     private fun startPreview() {
         val cam = camera ?: return
         val st = tv.surfaceTexture ?: return
+        val rd = reader ?: return
         st.setDefaultBufferSize(preview.width, preview.height)
-        val surface = Surface(st)
-        previewSurface = surface
-        @Suppress("DEPRECATION")
-        cam.createCaptureSession(listOf(surface, reader!!.surface), object : CameraCaptureSession.StateCallback() {
-            override fun onConfigured(s: CameraCaptureSession) { session = s; updatePreview() }
-            override fun onConfigureFailed(s: CameraCaptureSession) {}
-        }, handler)
+        val surface = previewSurface?.takeIf { previewTexture === st } ?: run {
+            try { previewSurface?.release() } catch (_: Exception) {}
+            Surface(st).also { previewSurface = it; previewTexture = st }
+        }
+        try {
+            @Suppress("DEPRECATION")
+            cam.createCaptureSession(listOf(surface, rd.surface), object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(s: CameraCaptureSession) {
+                    if (camera !== cam) { try { s.close() } catch (_: Exception) {}; return }
+                    session = s; updatePreview()
+                }
+                override fun onConfigureFailed(s: CameraCaptureSession) { toast("Camera preview failed") }
+            }, handler)
+        } catch (_: Exception) { }
     }
 
     /** Optical stabilization when the lens has it, and electronic stabilization of the viewfinder when the camera offers it. */
@@ -377,18 +437,25 @@ class CameraActivity : Activity() {
         override fun onAccuracyChanged(s: android.hardware.Sensor?, a: Int) {}
     }
 
+    private val previewCb = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            afState = result.get(CaptureResult.CONTROL_AF_STATE); aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+        }
+    }
+
     private fun updatePreview() {
         val cam = camera ?: return; val s = session ?: return; val ps = previewSurface ?: return
         if (recording) return
         try {
             val b = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(ps)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                set(CaptureRequest.CONTROL_AF_MODE, afMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE))
+                set(CaptureRequest.CONTROL_AE_MODE, previewAeMode())
                 cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
                 stabilize(this, true)
                 applyCommon(this, false)
             }
-            s.setRepeatingRequest(b.build(), null, handler)
+            s.setRepeatingRequest(b.build(), previewCb, handler)
         } catch (_: Exception) { }
     }
 
@@ -423,29 +490,40 @@ class CameraActivity : Activity() {
 
     /** Tap to focus: a ring where you tapped, the camera meters and focuses there, and an exposure slider appears at the side. */
     private fun focusAt(x: Float, y: Float) {
-        val a = chars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
-        val so = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val c = chars ?: return
+        val a = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        val so = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         val vw = tv.width.toFloat(); val vh = tv.height.toFloat()
-        val sx: Float; val sy: Float
-        if (so == 270) { sx = (1 - y / vh) * a.width(); sy = x / vw * a.height() } else { sx = y / vh * a.width(); sy = (1 - x / vw) * a.height() }
-        val half = (0.08f * minOf(a.width(), a.height())).toInt()
-        val left = (a.left + sx - half).toInt().coerceIn(a.left, a.right - 2 * half); val top = (a.top + sy - half).toInt().coerceIn(a.top, a.bottom - 2 * half)
+        if (vw <= 0f || vh <= 0f) return
+        // (x, y) are in the view's own coordinates, so they already ignore the selfie mirroring.
+        val nx: Float; val ny: Float
+        if (so == 270) { nx = 1 - y / vh; ny = x / vw } else { nx = y / vh; ny = 1 - x / vw }
+        // The tap is mapped into the part of the sensor that is currently visible, so it lands in the right place when zoomed in.
+        val crop = cropFor(zoom) ?: a
+        val half = (0.08f * minOf(crop.width(), crop.height())).toInt().coerceAtLeast(1)
+        val sx = crop.left + nx.coerceIn(0f, 1f) * crop.width(); val sy = crop.top + ny.coerceIn(0f, 1f) * crop.height()
+        val left = (sx - half).toInt().coerceIn(a.left, a.right - 2 * half); val top = (sy - half).toInt().coerceIn(a.top, a.bottom - 2 * half)
         focusRect = android.hardware.camera2.params.MeteringRectangle(left, top, 2 * half, 2 * half, 999)
+        val shownX = if (facing == CameraCharacteristics.LENS_FACING_FRONT) vw - x else x
+        focusRing.animate().cancel()
         focusRing.visibility = View.VISIBLE
-        focusRing.x = x - dp(32) + (tv.parent as View).left; focusRing.y = y - dp(32)
+        focusRing.x = shownX - dp(32) + (tv.parent as View).left; focusRing.y = y - dp(32)
         focusRing.scaleX = 1.5f; focusRing.scaleY = 1.5f; focusRing.alpha = 1f
-        focusRing.animate().scaleX(1f).scaleY(1f).setDuration(180).withEndAction { focusRing.animate().alpha(0f).setStartDelay(900).setDuration(300).withEndAction { focusRing.visibility = View.GONE; focusRing.alpha = 1f }.start() }.start()
+        focusRing.animate().scaleX(1f).scaleY(1f).setStartDelay(0).setDuration(180).withEndAction { focusRing.animate().alpha(0f).setStartDelay(900).setDuration(300).withEndAction { focusRing.visibility = View.GONE; focusRing.alpha = 1f }.start() }.start()
         evSlider.visibility = View.VISIBLE; evSlider.alpha = 1f
         evSlider.animate().cancel(); evSlider.animate().alpha(0f).setStartDelay(3500).setDuration(400).withEndAction { evSlider.visibility = View.GONE }.start()
         updatePreview()
+        val af = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.toList().orEmpty()
+        if (CaptureRequest.CONTROL_AF_MODE_AUTO !in af || (c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) <= 0) return
         try {
             val cam = camera ?: return; val ps = previewSurface ?: return
             val b = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(ps); set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
                 set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(focusRect)); set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(focusRect))
                 set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
             }
-            session?.capture(b.build(), null, handler)
+            session?.capture(b.build(), previewCb, handler)
         } catch (_: Exception) { }
     }
 
@@ -471,7 +549,10 @@ class CameraActivity : Activity() {
         if (hdrOn && scenes?.contains(CameraMetadata.CONTROL_SCENE_MODE_HDR) == true) {
             b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_USE_SCENE_MODE); b.set(CaptureRequest.CONTROL_SCENE_MODE, CameraMetadata.CONTROL_SCENE_MODE_HDR)
         } else effectList().getOrNull(effectIdx)?.takeIf { it != CameraMetadata.CONTROL_EFFECT_MODE_OFF }?.let { b.set(CaptureRequest.CONTROL_EFFECT_MODE, it) }
-        if (!still) focusRect?.let { b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)); b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
+        if (!still) focusRect?.let {
+            if ((c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0) b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it))
+            if ((c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0) b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it))
+        }
     }
 
     private fun setMode(m: Int) {
@@ -510,33 +591,59 @@ class CameraActivity : Activity() {
     private fun takePhoto() {
         if (waiting) return
         waiting = true
-        val start = android.os.SystemClock.uptimeMillis()
+        val t0 = android.os.SystemClock.uptimeMillis()
+        // Steady shutter: wait for the hand to settle, but never longer than a quarter of a second.
         val poll = object : Runnable {
             override fun run() {
-                if (motion < 0.12f || android.os.SystemClock.uptimeMillis() - start > 450) { waiting = false; lockFocusThenShoot() }
-                else tv.postDelayed(this, 30)
+                if (motion < 0.12f || android.os.SystemClock.uptimeMillis() - t0 > 250) prepareShot()
+                else tv.postDelayed(this, 25)
             }
         }
         poll.run()
     }
 
-    /** Daytime sharpness: ask the lens to settle and lock focus before the exposure instead of shooting mid-hunt. */
-    private fun lockFocusThenShoot() {
+    /** Waits for the autofocus to settle (it usually already has) and, when the flash may fire, for the flash metering, then shoots. */
+    private fun prepareShot() {
+        if (camera == null || session == null || previewSurface == null) { waiting = false; return }
+        val needFlash = hasFlash() && flashMode != 0 && mode != 2
+        val t0 = android.os.SystemClock.uptimeMillis()
+        var phase = 0; var t1 = 0L
+        val tick = object : Runnable {
+            override fun run() {
+                if (camera == null || session == null) { waiting = false; return }
+                val now = android.os.SystemClock.uptimeMillis()
+                if (phase == 0) {
+                    val st = afState
+                    val settled = st == null || st == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED || st == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                        st == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED || st == CaptureResult.CONTROL_AF_STATE_INACTIVE
+                    if (!settled && now - t0 < 700) { tv.postDelayed(this, 30); return }
+                    if (needFlash) { precapture(); phase = 1; t1 = now; tv.postDelayed(this, 150); return }
+                } else if (aeState == CaptureResult.CONTROL_AE_STATE_PRECAPTURE && now - t1 < 1500) { tv.postDelayed(this, 30); return }
+                waiting = false
+                handler?.post { shoot() }
+            }
+        }
+        tick.run()
+    }
+
+    /** Lets the camera meter for the flash (pre-flash) before a flash photo; without it flash shots come out dark or burnt. */
+    private fun precapture() {
         val cam = camera ?: return; val s = session ?: return; val ps = previewSurface ?: return
         try {
             val b = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(ps)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                set(CaptureRequest.CONTROL_AF_MODE, afMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE))
+                set(CaptureRequest.CONTROL_AE_MODE, stillAeMode())
                 cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
+                set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
             }
-            s.capture(b.build(), null, handler)
-            handler?.postDelayed({ shoot() }, 380)
-        } catch (_: Exception) { shoot() }
+            s.capture(b.build(), previewCb, handler)
+        } catch (_: Exception) { }
     }
 
     private fun startVideo() {
         val cam = camera ?: return; val ps = previewSurface ?: return
+        if (recorder != null) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) { requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2); return }
         try {
             val map = chars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
@@ -546,8 +653,9 @@ class CameraActivity : Activity() {
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4"); put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/Camera")
             }
             val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return
-            lastUri = uri
-            val fd = contentResolver.openFileDescriptor(uri, "w") ?: return
+            recUri = uri
+            val fd = contentResolver.openFileDescriptor(uri, "w")
+            if (fd == null) { try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}; recUri = null; return }
             videoFd = fd
             val rec = android.media.MediaRecorder(this).apply {
                 setAudioSource(android.media.MediaRecorder.AudioSource.MIC)
@@ -565,34 +673,52 @@ class CameraActivity : Activity() {
             @Suppress("DEPRECATION")
             cam.createCaptureSession(listOf(ps, rec.surface), object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
+                    // Stop was tapped, or the screen was left, while the session was still being set up.
+                    if (recorder !== rec || camera !== cam) { try { s.close() } catch (_: Exception) {}; return }
                     session = s
-                    val b = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                        addTarget(ps); addTarget(rec.surface)
-                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                        cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
-                        stabilize(this, true, video = true)
-                    }
-                    s.setRepeatingRequest(b.build(), null, handler)
-                    rec.start(); recording = true
-                    runOnUiThread { shutterDisc.background = shape(0xFFE5484D.toInt(), 8); shutterDisc.scaleX = 0.6f; shutterDisc.scaleY = 0.6f }
+                    try {
+                        val b = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                            addTarget(ps); addTarget(rec.surface)
+                            set(CaptureRequest.CONTROL_AF_MODE, afMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO))
+                            cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
+                            stabilize(this, true, video = true)
+                        }
+                        s.setRepeatingRequest(b.build(), null, handler)
+                        rec.start(); recording = true
+                        runOnUiThread { shutterDisc.background = shape(0xFFE5484D.toInt(), 8); shutterDisc.scaleX = 0.6f; shutterDisc.scaleY = 0.6f }
+                    } catch (e: Exception) { toast("Video failed: ${e.message}"); finishRecording(true) }
                 }
-                override fun onConfigureFailed(s: CameraCaptureSession) {}
+                override fun onConfigureFailed(s: CameraCaptureSession) { toast("Video failed"); finishRecording(true) }
             }, handler)
-        } catch (e: Exception) { Toast.makeText(this, "Video failed: ${e.message}", Toast.LENGTH_LONG).show() }
+        } catch (e: Exception) {
+            toast("Video failed: ${e.message}")
+            finishRecording(true)
+        }
     }
 
-    private fun stopVideo() {
+    private fun stopVideo() = finishRecording(true)
+
+    /** Stops and saves the video (or drops a broken one). Also used when the screen is left mid-recording, so the viewfinder never stays frozen. */
+    private fun finishRecording(restartPreview: Boolean) {
         val rec = recorder
+        val wasRecording = recording
         recording = false
-        try { rec?.stop() } catch (_: Exception) {}
+        var ok = wasRecording
+        try { rec?.stop() } catch (_: Exception) { ok = false }
         try { rec?.release() } catch (_: Exception) {}
         recorder = null
         try { videoFd?.close() } catch (_: Exception) {}
         videoFd = null
-        shutterDisc.scaleX = 1f; shutterDisc.scaleY = 1f; shutterDisc.background = circle(0xFFE5484D.toInt())
-        Toast.makeText(this, "Video saved to DCIM/Camera", Toast.LENGTH_SHORT).show()
-        try { session?.close() } catch (_: Exception) {}
-        startPreview()
+        val uri = recUri; recUri = null
+        if (uri != null) {
+            if (ok) lastUri = uri else try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+        }
+        runOnUiThread {
+            shutterDisc.scaleX = 1f; shutterDisc.scaleY = 1f; shutterDisc.background = circle(if (mode == 1) 0xFFE5484D.toInt() else 0xFFFFFFFF.toInt())
+            if (ok) Toast.makeText(this, "Video saved to DCIM/Camera", Toast.LENGTH_SHORT).show()
+        }
+        if (restartPreview && camera != null) { try { session?.close() } catch (_: Exception) {}; session = null; startPreview() }
+        if (ok && uri != null) showThumb(uri)
     }
 
     private fun shoot() {
@@ -601,50 +727,67 @@ class CameraActivity : Activity() {
         try {
             val b = cam.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(r.surface)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                set(CaptureRequest.CONTROL_AF_MODE, afMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE))
                 set(CaptureRequest.JPEG_QUALITY, 97.toByte())
                 // Best noise reduction and sharpening when the camera supports them (the default is a fast, softer pass).
                 if (c?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)?.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) == true)
                     set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
                 if (c?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)?.contains(CaptureRequest.EDGE_MODE_HIGH_QUALITY) == true)
                     set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
-                set(CaptureRequest.CONTROL_AE_MODE, when (flashMode) {
-                    2 -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
-                    1 -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
-                    else -> CaptureRequest.CONTROL_AE_MODE_ON })
-                if (flashMode == 0) set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+                set(CaptureRequest.CONTROL_AE_MODE, stillAeMode())
+                if (flashMode == 0 && hasFlash()) set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
                 set(CaptureRequest.JPEG_ORIENTATION, chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90)
                 cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
                 stabilize(this, false)
                 applyCommon(this, true)
             }
-            s.capture(b.build(), null, handler)
-            // Back to continuous focus after the locked shot.
-            handler?.postDelayed({
-                try {
-                    val cancel = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                        previewSurface?.let { addTarget(it) }
-                        set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
-                    }
-                    session?.capture(cancel.build(), null, handler)
-                } catch (_: Exception) {}
-                updatePreview()
-            }, 700)
-            shutterRing.animate().scaleX(1.12f).scaleY(1.12f).setDuration(90).withEndAction { shutterRing.animate().scaleX(1f).scaleY(1f).setDuration(120).start() }.start()
-        } catch (_: Exception) { }
+            s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) { toast("Photo failed, try again") }
+            }, handler)
+            // This runs on the camera thread, views may only be touched on the UI thread.
+            runOnUiThread { shutterRing.animate().scaleX(1.12f).scaleY(1.12f).setDuration(90).withEndAction { shutterRing.animate().scaleX(1f).scaleY(1f).setDuration(120).start() }.start() }
+        } catch (_: Exception) { toast("Photo failed, try again") }
     }
 
     private fun save(bytes: ByteArray) {
-        val name = "AOS_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jpg"
+        val name = "AOS_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date()) + ".jpg"
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, name); put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/Camera")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/Camera"); put(MediaStore.Images.Media.DATE_TAKEN, System.currentTimeMillis())
         }
-        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
-        contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+        val uri = try { contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) } catch (_: Exception) { null }
+        if (uri == null) { toast("Could not save the photo"); return }
+        try { contentResolver.openOutputStream(uri)?.use { it.write(bytes) } } catch (_: Exception) { toast("Could not save the photo"); return }
         lastUri = uri
-        val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
-        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-        runOnUiThread { thumb.setImageBitmap(bmp); Toast.makeText(this, "Saved to DCIM/Camera", Toast.LENGTH_SHORT).show() }
+        runOnUiThread { Toast.makeText(this, "Saved to DCIM/Camera", Toast.LENGTH_SHORT).show() }
+        showThumb(uri, bytes)
+    }
+
+    /** The gallery thumbnail, upright: the system thumbnail honours the photo's rotation, which a plain decode of the JPEG does not. */
+    private fun showThumb(uri: android.net.Uri, jpeg: ByteArray? = null) {
+        val bmp = try { contentResolver.loadThumbnail(uri, Size(320, 320), null) } catch (_: Exception) {
+            jpeg?.let {
+                val raw = BitmapFactory.decodeByteArray(it, 0, it.size, BitmapFactory.Options().apply { inSampleSize = 8 })
+                val deg = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+                if (raw == null) null else android.graphics.Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, android.graphics.Matrix().apply { postRotate(deg.toFloat()) }, true)
+            }
+        }
+        if (bmp != null) runOnUiThread { thumb.setImageBitmap(bmp) }
+    }
+
+    /** On opening, shows the newest photo or video in DCIM/Camera instead of an empty box. */
+    private fun showLastThumb() {
+        Thread {
+            try {
+                var bestUri: android.net.Uri? = null; var bestTime = -1L
+                for (base in listOf(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)) {
+                    contentResolver.query(base, arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DATE_ADDED),
+                        "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?", arrayOf("DCIM/Camera%"), "${MediaStore.MediaColumns.DATE_ADDED} DESC")?.use { cur ->
+                        if (cur.moveToFirst() && cur.getLong(1) > bestTime) { bestTime = cur.getLong(1); bestUri = ContentUris.withAppendedId(base, cur.getLong(0)) }
+                    }
+                }
+                bestUri?.let { showThumb(it) }
+            } catch (_: Exception) { }
+        }.start()
     }
 }

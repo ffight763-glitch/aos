@@ -52,8 +52,8 @@ class CameraActivity : Activity() {
     private lateinit var thumb: ImageView
     private lateinit var flashIcon: ImageView
     private lateinit var flashText: TextView
-    private lateinit var zoomOne: TextView
-    private lateinit var zoomTwo: TextView
+    private val zoomBtns = ArrayList<TextView>()
+    private lateinit var faceOverlay: FaceOverlay
     private lateinit var shutterRing: View
 
     private val manager by lazy { getSystemService(CameraManager::class.java) }
@@ -163,11 +163,12 @@ class CameraActivity : Activity() {
             addView(menu, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER_VERTICAL or Gravity.END).apply { marginEnd = dp(14) })
         }
 
-        zoomOne = label("1×", 14f, 0xFFFFFFFF.toInt(), true).apply { setOnClickListener { setZoom(1f) } }
-        zoomTwo = label("2", 14f, 0xFFFFFFFF.toInt(), true).apply { setOnClickListener { setZoom(2f) } }
         val zoomPill = LinearLayout(this).apply {
             gravity = Gravity.CENTER; background = shape(0x99000000.toInt(), 22); setPadding(dp(4), dp(4), dp(4), dp(4))
-            addView(zoomOne, LinearLayout.LayoutParams(dp(44), dp(36))); addView(zoomTwo, LinearLayout.LayoutParams(dp(44), dp(36)))
+            for (z in zoomSteps) {
+                val b = label(zoomText(z), 14f, 0xFFFFFFFF.toInt(), true).apply { setOnClickListener { animateZoom(z) } }
+                zoomBtns.add(b); addView(b, LinearLayout.LayoutParams(dp(44), dp(36)))
+            }
         }
 
         photoLabel = label("PHOTO", 15f, p.accent, true).apply { setPadding(dp(18), dp(10), dp(18), dp(10)); setOnClickListener { setMode(0) } }
@@ -214,6 +215,7 @@ class CameraActivity : Activity() {
             }
         }.apply { visibility = View.GONE }
         levelView = LevelView(this, p.accent).apply { visibility = View.GONE }
+        faceOverlay = FaceOverlay(this, p.accent)
         focusRing = View(this).apply { background = circle(0x00000000, p.accent, 2); visibility = View.GONE }
         evSlider = VerticalSlider(this, p, R.drawable.ic_style) { v -> evValue = v; updatePreview() }.apply { value = 0.5f; visibility = View.GONE }
 
@@ -256,6 +258,7 @@ class CameraActivity : Activity() {
             addView(zoomPill, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(14) })
             addView(countdown, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
             addView(gridView, FrameLayout.LayoutParams(-1, -1))
+            addView(faceOverlay, FrameLayout.LayoutParams(-1, -1))
             addView(levelView, FrameLayout.LayoutParams(-1, -1))
             addView(focusRing, FrameLayout.LayoutParams(dp(64), dp(64)))
             addView(evSlider, FrameLayout.LayoutParams(dp(40), dp(150), Gravity.END or Gravity.CENTER_VERTICAL).apply { marginEnd = dp(10) })
@@ -289,10 +292,14 @@ class CameraActivity : Activity() {
     }
 
     private fun paintZoom() {
-        val two = zoom >= 1.5f
-        zoomOne.setTextColor(if (!two) p.accent else 0xFFFFFFFF.toInt()); zoomTwo.setTextColor(if (two) p.accent else 0xFFFFFFFF.toInt())
-        zoomOne.text = if (!two) "${"%.1f".format(Locale.US, zoom).removeSuffix(".0")}×" else "1"
-        zoomTwo.text = if (two) "${"%.1f".format(Locale.US, zoom).removeSuffix(".0")}×" else "2"
+        val mz = maxZoom()
+        var nearest = 0
+        for (i in zoomSteps.indices) if (Math.abs(zoomSteps[i] - zoom) < Math.abs(zoomSteps[nearest] - zoom)) nearest = i
+        for ((i, b) in zoomBtns.withIndex()) {
+            b.visibility = if (i == 0 || zoomSteps[i] <= mz + 0.01f) View.VISIBLE else View.GONE
+            b.setTextColor(if (i == nearest) p.accent else 0xFFFFFFFF.toInt())
+            b.text = if (i == nearest) zoomText(zoom) + "×" else zoomText(zoomSteps[i])
+        }
     }
 
     private fun maxZoom() = (chars?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).coerceAtMost(8f)
@@ -317,16 +324,20 @@ class CameraActivity : Activity() {
         else { Toast.makeText(this, "Camera access is needed to take photos", Toast.LENGTH_LONG).show(); finish() }
     }
 
+    override fun onDestroy() { faceExec.shutdownNow(); super.onDestroy() }
+
     override fun onResume() {
         super.onResume()
         thread = HandlerThread("aos-camera").also { it.start(); handler = Handler(it.looper) }
         if (tv.isAvailable) openCamera()
         showLastThumb(); updateLevelSensor()
+        active = true; tv.removeCallbacks(softFaceTick); tv.postDelayed(softFaceTick, 800)
         val sm = getSystemService(android.hardware.SensorManager::class.java)
         sm.getDefaultSensor(android.hardware.Sensor.TYPE_GYROSCOPE)?.let { sm.registerListener(gyro, it, android.hardware.SensorManager.SENSOR_DELAY_GAME) }
     }
 
     override fun onPause() {
+        active = false; tv.removeCallbacks(softFaceTick); faceOverlay.set(emptyList()); faceFocus = false
         if (recorder != null) finishRecording(false)
         getSystemService(android.hardware.SensorManager::class.java).let { it.unregisterListener(gyro); it.unregisterListener(levelListener) }
         closeCamera()
@@ -458,6 +469,7 @@ class CameraActivity : Activity() {
     private val previewCb = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
             afState = result.get(CaptureResult.CONTROL_AF_STATE); aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+            if (faceMode() != null) onHardwareFaces(result.get(CaptureResult.STATISTICS_FACES))
         }
     }
 
@@ -469,6 +481,7 @@ class CameraActivity : Activity() {
                 addTarget(ps)
                 set(CaptureRequest.CONTROL_AF_MODE, afMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE))
                 set(CaptureRequest.CONTROL_AE_MODE, previewAeMode())
+                faceMode()?.let { set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, it) }
                 cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
                 stabilize(this, true)
                 applyCommon(this, false)
@@ -478,6 +491,116 @@ class CameraActivity : Activity() {
     }
 
     private var waiting = false
+
+    // ---- Faces and people: frames around them and focus / exposure on the biggest one -------------------------------------------
+    private var active = false
+    private var faceFocus = false
+    private var lastFaceUpdate = 0L
+    private var tapUntil = 0L
+    private val faceExec = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    /** Hardware face detection when the camera offers it (works on the front and the back camera). */
+    private fun faceMode(): Int? {
+        val c = chars ?: return null
+        if ((c.get(CameraCharacteristics.STATISTICS_INFO_MAX_FACE_COUNT) ?: 0) <= 0) return null
+        val modes = c.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES) ?: return null
+        return CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE.takeIf { it in modes }
+    }
+
+    /** Where in the sensor a tap at view position ([x], [y]) lands, as a metering square; follows the zoom crop. */
+    private fun meteringAt(x: Float, y: Float): android.hardware.camera2.params.MeteringRectangle? {
+        val c = chars ?: return null
+        val a = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return null
+        val so = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val vw = tv.width.toFloat(); val vh = tv.height.toFloat()
+        if (vw <= 0f || vh <= 0f) return null
+        // (x, y) are in the view's own coordinates, so they already ignore the selfie mirroring.
+        val nx: Float; val ny: Float
+        if (so == 270) { nx = 1 - y / vh; ny = x / vw } else { nx = y / vh; ny = 1 - x / vw }
+        val crop = cropFor(zoom) ?: a
+        val half = (0.08f * minOf(crop.width(), crop.height())).toInt().coerceAtLeast(1)
+        val sx = crop.left + nx.coerceIn(0f, 1f) * crop.width(); val sy = crop.top + ny.coerceIn(0f, 1f) * crop.height()
+        val left = (sx - half).toInt().coerceIn(a.left, a.right - 2 * half); val top = (sy - half).toInt().coerceIn(a.top, a.bottom - 2 * half)
+        return android.hardware.camera2.params.MeteringRectangle(left, top, 2 * half, 2 * half, 999)
+    }
+
+    private fun onHardwareFaces(faces: Array<android.hardware.camera2.params.Face>?) {
+        val c = chars ?: return
+        val a = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        val so = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val crop = cropFor(zoom) ?: a
+        val vw = tv.width.toFloat(); val vh = tv.height.toFloat()
+        if (vw <= 0f || vh <= 0f) return
+        fun local(sx: Int, sy: Int): android.graphics.PointF {
+            val nx = (sx - crop.left).toFloat() / crop.width(); val ny = (sy - crop.top).toFloat() / crop.height()
+            return if (so == 270) android.graphics.PointF(ny * vw, (1 - nx) * vh) else android.graphics.PointF((1 - ny) * vw, nx * vh)
+        }
+        val rects = faces.orEmpty().filter { it.score >= 40 }.map { f ->
+            val p1 = local(f.bounds.left, f.bounds.top); val p2 = local(f.bounds.right, f.bounds.bottom)
+            android.graphics.RectF(Math.min(p1.x, p2.x), Math.min(p1.y, p2.y), Math.max(p1.x, p2.x), Math.max(p1.y, p2.y))
+        }
+        handleFaces(rects)
+    }
+
+    /** [rects] are in the viewfinder's own (unmirrored) coordinates. Draws them and keeps focus and exposure on the biggest face. */
+    private fun handleFaces(rects: List<android.graphics.RectF>) {
+        val vw = tv.width.toFloat()
+        val front = facing == CameraCharacteristics.LENS_FACING_FRONT
+        val shown = rects.map { if (front) android.graphics.RectF(vw - it.right, it.top, vw - it.left, it.bottom) else it }
+        runOnUiThread { faceOverlay.set(shown) }
+        if (recording) return
+        val now = android.os.SystemClock.uptimeMillis()
+        val big = rects.maxByOrNull { it.width() * it.height() }
+        if (big != null) {
+            if (!(focusRect == null || faceFocus || now > tapUntil) || now - lastFaceUpdate < 500) return
+            val mr = meteringAt(big.centerX(), big.centerY()) ?: return
+            val cur = focusRect
+            val moved = cur == null || !faceFocus ||
+                Math.hypot((mr.rect.centerX() - cur.rect.centerX()).toDouble(), (mr.rect.centerY() - cur.rect.centerY()).toDouble()) > mr.width * 0.6
+            if (moved) { faceFocus = true; focusRect = mr; lastFaceUpdate = now; updatePreview() }
+        } else if (faceFocus && now - lastFaceUpdate > 800) {
+            faceFocus = false; focusRect = null; lastFaceUpdate = now; updatePreview()
+        }
+    }
+
+    /** Cameras that cannot report faces themselves: look at a small copy of the viewfinder a couple of times a second. */
+    private val softFaceTick = object : Runnable {
+        override fun run() {
+            if (!active) return
+            if (faceMode() == null && camera != null && tv.isAvailable && !recording && tv.width > 0) {
+                try {
+                    val bmp = tv.getBitmap(android.graphics.Bitmap.createBitmap(240, 320, android.graphics.Bitmap.Config.RGB_565))
+                    val vw = tv.width.toFloat(); val vh = tv.height.toFloat()
+                    faceExec.execute {
+                        try {
+                            val det = android.media.FaceDetector(bmp.width, bmp.height, 4)
+                            val found = arrayOfNulls<android.media.FaceDetector.Face>(4)
+                            val n = det.findFaces(bmp, found)
+                            val kx = vw / bmp.width; val ky = vh / bmp.height
+                            val rects = (0 until n).mapNotNull { found[it] }.filter { it.confidence() > 0.4f }.map { f ->
+                                val m = android.graphics.PointF(); f.getMidPoint(m); val e = f.eyesDistance()
+                                android.graphics.RectF((m.x - 1.4f * e) * kx, (m.y - 1.2f * e) * ky, (m.x + 1.4f * e) * kx, (m.y + 1.7f * e) * ky)
+                            }
+                            handleFaces(rects)
+                        } catch (_: Exception) { }
+                    }
+                } catch (_: Exception) { }
+            }
+            tv.postDelayed(this, 450)
+        }
+    }
+
+    private val zoomSteps = listOf(1f, 2f, 3f, 5f)
+    private var zoomAnim: android.animation.ValueAnimator? = null
+
+    private fun zoomText(z: Float) = "%.1f".format(Locale.US, z).removeSuffix(".0")
+
+    private fun animateZoom(to: Float) {
+        zoomAnim?.cancel()
+        zoomAnim = android.animation.ValueAnimator.ofFloat(zoom, to.coerceIn(1f, maxZoom())).apply {
+            duration = 220; addUpdateListener { setZoom(it.animatedValue as Float) }; start()
+        }
+    }
 
     /** The live filter is a colour matrix on the viewfinder itself (the camera's own effect modes are missing on many phones). */
     private fun applyFilterPreview() {
@@ -517,19 +640,9 @@ class CameraActivity : Activity() {
     /** Tap to focus: a ring where you tapped, the camera meters and focuses there, and an exposure slider appears at the side. */
     private fun focusAt(x: Float, y: Float) {
         val c = chars ?: return
-        val a = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
-        val so = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-        val vw = tv.width.toFloat(); val vh = tv.height.toFloat()
-        if (vw <= 0f || vh <= 0f) return
-        // (x, y) are in the view's own coordinates, so they already ignore the selfie mirroring.
-        val nx: Float; val ny: Float
-        if (so == 270) { nx = 1 - y / vh; ny = x / vw } else { nx = y / vh; ny = 1 - x / vw }
-        // The tap is mapped into the part of the sensor that is currently visible, so it lands in the right place when zoomed in.
-        val crop = cropFor(zoom) ?: a
-        val half = (0.08f * minOf(crop.width(), crop.height())).toInt().coerceAtLeast(1)
-        val sx = crop.left + nx.coerceIn(0f, 1f) * crop.width(); val sy = crop.top + ny.coerceIn(0f, 1f) * crop.height()
-        val left = (sx - half).toInt().coerceIn(a.left, a.right - 2 * half); val top = (sy - half).toInt().coerceIn(a.top, a.bottom - 2 * half)
-        focusRect = android.hardware.camera2.params.MeteringRectangle(left, top, 2 * half, 2 * half, 999)
+        val vw = tv.width.toFloat()
+        focusRect = meteringAt(x, y) ?: return
+        faceFocus = false; tapUntil = android.os.SystemClock.uptimeMillis() + 4000
         val shownX = if (facing == CameraCharacteristics.LENS_FACING_FRONT) vw - x else x
         focusRing.animate().cancel()
         focusRing.visibility = View.VISIBLE

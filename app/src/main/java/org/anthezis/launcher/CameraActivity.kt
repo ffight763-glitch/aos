@@ -90,6 +90,12 @@ class CameraActivity : Activity() {
     private var hdrOn = false
     private var effectIdx = 0
     private var levelOn = false
+    private var cleanOn = false
+    @Volatile private var cleanFrames: MutableList<ByteArray>? = null
+    private var cleanProtect: android.graphics.RectF? = null
+    @Volatile private var lastFaces: List<android.graphics.RectF> = emptyList()
+    @Volatile private var lastFacesAt = 0L
+    private lateinit var toolClean: TextView
     @Volatile private var hdrFrames: MutableList<ByteArray>? = null
     private lateinit var levelView: LevelView
     private lateinit var toolLevel: TextView
@@ -179,7 +185,7 @@ class CameraActivity : Activity() {
 
         // Tools row: grid lines, HDR and live filters.
         fun tool(t: String, onClick: () -> Unit) = label(t, 12f, 0xFFFFFFFF.toInt(), true).apply {
-            background = shape(0x33FFFFFF, 16); setPadding(dp(14), dp(7), dp(14), dp(7)); setOnClickListener { onClick() }
+            background = shape(0x33FFFFFF, 16); setPadding(dp(11), dp(7), dp(11), dp(7)); setOnClickListener { onClick() }
         }
         toolGrid = tool("Grid") { gridOn = !gridOn; paintTools() }
         toolHdr = tool("HDR") {
@@ -188,9 +194,13 @@ class CameraActivity : Activity() {
         }
         toolFilter = tool("Filter") { effectIdx = (effectIdx + 1) % CameraFx.filterNames.size; paintTools(); applyFilterPreview() }
         toolLevel = tool("Level") { levelOn = !levelOn; paintTools(); updateLevelSensor() }
+        toolClean = tool("Clean") {
+            cleanOn = !cleanOn; paintTools()
+            if (cleanOn) Toast.makeText(this, "Clean: 5 shots over 2 s, people who move out of the frame disappear. Best on a tripod or a steady hand", Toast.LENGTH_LONG).show()
+        }
         val tools = LinearLayout(this).apply {
             gravity = Gravity.CENTER
-            for (v in listOf(toolGrid, toolHdr, toolFilter, toolLevel)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(5); marginEnd = dp(5) })
+            for (v in listOf(toolGrid, toolHdr, toolFilter, toolLevel, toolClean)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(3); marginEnd = dp(3) })
         }
         // Pro mode: manual ISO and shutter speed.
         proIsoText = label("ISO", 12f, 0xFFFFFFFF.toInt(), true)
@@ -352,7 +362,7 @@ class CameraActivity : Activity() {
         try { reader?.close() } catch (_: Exception) {}
         try { previewSurface?.release() } catch (_: Exception) {}
         session = null; camera = null; reader = null; previewSurface = null; previewTexture = null
-        afState = null; aeState = null; focusRect = null; hdrFrames = null
+        afState = null; aeState = null; focusRect = null; hdrFrames = null; cleanFrames = null
     }
 
     private fun hasFlash() = chars?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
@@ -548,6 +558,7 @@ class CameraActivity : Activity() {
         val front = facing == CameraCharacteristics.LENS_FACING_FRONT
         val shown = rects.map { if (front) android.graphics.RectF(vw - it.right, it.top, vw - it.left, it.bottom) else it }
         runOnUiThread { faceOverlay.set(shown) }
+        lastFaces = rects; lastFacesAt = android.os.SystemClock.uptimeMillis()
         if (recording) return
         val now = android.os.SystemClock.uptimeMillis()
         val big = rects.maxByOrNull { it.width() * it.height() }
@@ -620,7 +631,7 @@ class CameraActivity : Activity() {
 
     private fun paintTools() {
         fun on(v: TextView, active: Boolean) { v.background = shape(if (active) p.accent else 0x33FFFFFF, 16); v.setTextColor(if (active) p.onAccent else 0xFFFFFFFF.toInt()) }
-        on(toolGrid, gridOn); on(toolHdr, hdrOn); on(toolFilter, effectIdx > 0); on(toolLevel, levelOn)
+        on(toolGrid, gridOn); on(toolHdr, hdrOn); on(toolFilter, effectIdx > 0); on(toolLevel, levelOn); on(toolClean, cleanOn)
         toolFilter.text = CameraFx.filterNames[effectIdx]
         gridView.visibility = if (gridOn) View.VISIBLE else View.GONE
     }
@@ -883,9 +894,43 @@ class CameraActivity : Activity() {
     private fun hardwareHdr() = chars?.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)?.contains(CameraMetadata.CONTROL_SCENE_MODE_HDR) == true
 
     private fun shoot() {
+        if (cleanOn && mode == 0 && cleanFrames == null) { shootClean(); return }
         val c = chars
         val range = c?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
         if (hdrOn && mode == 0 && !hardwareHdr() && range != null && range.upper > 0 && range.lower < 0 && hdrFrames == null) shootHdr() else shootOnce()
+    }
+
+    /** Five shots 0.4 s apart; [CameraFx.cleanMedian] then removes whoever moved. The biggest face is treated as the main person and kept intact. */
+    private fun shootClean() {
+        val cam = camera ?: return; val s = session ?: return; val r = reader ?: return
+        val vw = tv.width.toFloat(); val vh = tv.height.toFloat()
+        val faces = lastFaces
+        val main = if (android.os.SystemClock.uptimeMillis() - lastFacesAt < 1500 && vw > 0f) faces.maxByOrNull { it.width() * it.height() } else null
+        cleanProtect = main?.let {
+            val half = it.width() * 1.6f
+            android.graphics.RectF(((it.centerX() - half) / vw).coerceIn(0f, 1f), ((it.top - it.height() * 0.4f) / vh).coerceIn(0f, 1f),
+                ((it.centerX() + half) / vw).coerceIn(0f, 1f), 1f)
+        }
+        val others = if (main != null) faces.size - 1 else 0
+        cleanFrames = ArrayList()
+        toast(if (others > 0) "Clean: $others other people in the frame, hold still for 2 s" else "Clean: hold still for 2 s")
+        runOnUiThread { shutterRing.animate().scaleX(1.12f).scaleY(1.12f).setDuration(90).withEndAction { shutterRing.animate().scaleX(1f).scaleY(1f).setDuration(120).start() }.start() }
+        var n = 0
+        val step = object : Runnable {
+            override fun run() {
+                if (cleanFrames == null || camera == null) return
+                try {
+                    val b = stillBuilder(cam, r)
+                    b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
+                        override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) { cleanFrames = null; toast("Clean failed, try again") }
+                    }, handler)
+                } catch (_: Exception) { cleanFrames = null; return }
+                n++
+                if (n < 5) handler?.postDelayed(this, 400)
+            }
+        }
+        step.run()
     }
 
     private fun shootOnce() {
@@ -925,6 +970,20 @@ class CameraActivity : Activity() {
 
     /** Every JPEG the camera delivers comes here: normal photos are saved, HDR frames are collected until all three are in. */
     private fun onJpeg(bytes: ByteArray) {
+        val cf = cleanFrames
+        if (cf != null) {
+            cf.add(bytes)
+            if (cf.size >= 5) {
+                cleanFrames = null
+                val all = ArrayList(cf); val prot = cleanProtect
+                toast("Clean: merging…")
+                Thread {
+                    val out = try { CameraFx.cleanMedian(all, prot, CameraFx.filterMatrix(effectIdx)) } catch (_: Throwable) { null }
+                    if (out != null) store(out, true) else { toast("Clean failed, saved a normal photo"); save(all[all.size / 2]) }
+                }.start()
+            }
+            return
+        }
         val frames = hdrFrames
         if (frames == null) { save(bytes); return }
         frames.add(bytes)

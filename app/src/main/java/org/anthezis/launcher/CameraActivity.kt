@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.graphics.Paint
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
@@ -88,6 +89,14 @@ class CameraActivity : Activity() {
     private var gridOn = false
     private var hdrOn = false
     private var effectIdx = 0
+    private var levelOn = false
+    @Volatile private var hdrFrames: MutableList<ByteArray>? = null
+    private lateinit var levelView: LevelView
+    private lateinit var toolLevel: TextView
+    private val levelListener = object : android.hardware.SensorEventListener {
+        override fun onSensorChanged(e: android.hardware.SensorEvent) { levelView.feed(e.values[0], e.values[1], e.values[2]) }
+        override fun onAccuracyChanged(s: android.hardware.Sensor?, a: Int) {}
+    }
     private var evValue = 0.5f                 // 0..1, 0.5 = no exposure compensation
     private var focusRect: android.hardware.camera2.params.MeteringRectangle? = null
     private var proIso = 0.25f
@@ -172,11 +181,15 @@ class CameraActivity : Activity() {
             background = shape(0x33FFFFFF, 16); setPadding(dp(14), dp(7), dp(14), dp(7)); setOnClickListener { onClick() }
         }
         toolGrid = tool("Grid") { gridOn = !gridOn; paintTools() }
-        toolHdr = tool("HDR") { hdrOn = !hdrOn; paintTools(); updatePreview() }
-        toolFilter = tool("Filter") { effectIdx = (effectIdx + 1) % effectList().size; paintTools(); updatePreview() }
+        toolHdr = tool("HDR") {
+            hdrOn = !hdrOn; paintTools(); updatePreview()
+            if (hdrOn && mode == 0 && !hardwareHdr()) Toast.makeText(this, "HDR: takes 3 shots and merges them, hold still", Toast.LENGTH_SHORT).show()
+        }
+        toolFilter = tool("Filter") { effectIdx = (effectIdx + 1) % CameraFx.filterNames.size; paintTools(); applyFilterPreview() }
+        toolLevel = tool("Level") { levelOn = !levelOn; paintTools(); updateLevelSensor() }
         val tools = LinearLayout(this).apply {
             gravity = Gravity.CENTER
-            for (v in listOf(toolGrid, toolHdr, toolFilter)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(5); marginEnd = dp(5) })
+            for (v in listOf(toolGrid, toolHdr, toolFilter, toolLevel)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(5); marginEnd = dp(5) })
         }
         // Pro mode: manual ISO and shutter speed.
         proIsoText = label("ISO", 12f, 0xFFFFFFFF.toInt(), true)
@@ -200,6 +213,7 @@ class CameraActivity : Activity() {
                 for (i in 1..2) { c.drawLine(width * i / 3f, 0f, width * i / 3f, height.toFloat(), line); c.drawLine(0f, height * i / 3f, width.toFloat(), height * i / 3f, line) }
             }
         }.apply { visibility = View.GONE }
+        levelView = LevelView(this, p.accent).apply { visibility = View.GONE }
         focusRing = View(this).apply { background = circle(0x00000000, p.accent, 2); visibility = View.GONE }
         evSlider = VerticalSlider(this, p, R.drawable.ic_style) { v -> evValue = v; updatePreview() }.apply { value = 0.5f; visibility = View.GONE }
 
@@ -242,6 +256,7 @@ class CameraActivity : Activity() {
             addView(zoomPill, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(14) })
             addView(countdown, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
             addView(gridView, FrameLayout.LayoutParams(-1, -1))
+            addView(levelView, FrameLayout.LayoutParams(-1, -1))
             addView(focusRing, FrameLayout.LayoutParams(dp(64), dp(64)))
             addView(evSlider, FrameLayout.LayoutParams(dp(40), dp(150), Gravity.END or Gravity.CENTER_VERTICAL).apply { marginEnd = dp(10) })
         }
@@ -257,7 +272,10 @@ class CameraActivity : Activity() {
             addView(View(this@CameraActivity), LinearLayout.LayoutParams(-1, 0, 1f))
         })
         paintFlash(); paintZoom(); paintTools(); paintPro()
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
+        // Camera, plus read access to photos and videos so the thumbnail can show the latest one.
+        val need = listOf(Manifest.permission.CAMERA, Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+            .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (need.isNotEmpty()) requestPermissions(need.toTypedArray(), 1)
     }
 
     private fun circle(color: Int, stroke: Int? = null, strokeDp: Int = 2) = android.graphics.drawable.GradientDrawable().apply {
@@ -295,7 +313,7 @@ class CameraActivity : Activity() {
             if (grantResults.firstOrNull() != PackageManager.PERMISSION_GRANTED) Toast.makeText(this, "Microphone access is needed for video sound", Toast.LENGTH_LONG).show()
             return
         }
-        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) openCamera()
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) { openCamera(); showLastThumb() }
         else { Toast.makeText(this, "Camera access is needed to take photos", Toast.LENGTH_LONG).show(); finish() }
     }
 
@@ -303,14 +321,14 @@ class CameraActivity : Activity() {
         super.onResume()
         thread = HandlerThread("aos-camera").also { it.start(); handler = Handler(it.looper) }
         if (tv.isAvailable) openCamera()
-        showLastThumb()
+        showLastThumb(); updateLevelSensor()
         val sm = getSystemService(android.hardware.SensorManager::class.java)
         sm.getDefaultSensor(android.hardware.Sensor.TYPE_GYROSCOPE)?.let { sm.registerListener(gyro, it, android.hardware.SensorManager.SENSOR_DELAY_GAME) }
     }
 
     override fun onPause() {
         if (recorder != null) finishRecording(false)
-        getSystemService(android.hardware.SensorManager::class.java).unregisterListener(gyro)
+        getSystemService(android.hardware.SensorManager::class.java).let { it.unregisterListener(gyro); it.unregisterListener(levelListener) }
         closeCamera()
         thread?.quitSafely(); thread = null; handler = null
         super.onPause()
@@ -323,7 +341,7 @@ class CameraActivity : Activity() {
         try { reader?.close() } catch (_: Exception) {}
         try { previewSurface?.release() } catch (_: Exception) {}
         session = null; camera = null; reader = null; previewSurface = null; previewTexture = null
-        afState = null; aeState = null; focusRect = null
+        afState = null; aeState = null; focusRect = null; hdrFrames = null
     }
 
     private fun hasFlash() = chars?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
@@ -365,9 +383,9 @@ class CameraActivity : Activity() {
             preview = map.getOutputSizes(SurfaceTexture::class.java).filter { it.width * 3 == it.height * 4 && it.width <= 1920 }.maxByOrNull { it.width } ?: Size(1280, 960)
             // Full-resolution 4:3 stills (the sharpest the sensor offers up to ~32 MP); 4:3 matches the viewfinder.
             val jpeg = map.getOutputSizes(ImageFormat.JPEG).filter { it.width * 3 == it.height * 4 && it.width <= 6600 }.maxByOrNull { it.width } ?: Size(1280, 960)
-            reader = ImageReader.newInstance(jpeg.width, jpeg.height, ImageFormat.JPEG, 2).apply {
+            reader = ImageReader.newInstance(jpeg.width, jpeg.height, ImageFormat.JPEG, 4).apply {
                 setOnImageAvailableListener({ r -> r.acquireNextImage()?.use { img ->
-                    val buf = img.planes[0].buffer; val bytes = ByteArray(buf.remaining()); buf.get(bytes); save(bytes)
+                    val buf = img.planes[0].buffer; val bytes = ByteArray(buf.remaining()); buf.get(bytes); onJpeg(bytes)
                 } }, handler)
             }
             // The selfie viewfinder is mirrored like a mirror, the saved photo is not.
@@ -461,18 +479,26 @@ class CameraActivity : Activity() {
 
     private var waiting = false
 
-    private fun effectList(): List<Int> {
-        val avail = chars?.get(CameraCharacteristics.CONTROL_AVAILABLE_EFFECTS)?.toList().orEmpty()
-        return listOf(CameraMetadata.CONTROL_EFFECT_MODE_OFF) + listOf(CameraMetadata.CONTROL_EFFECT_MODE_MONO, CameraMetadata.CONTROL_EFFECT_MODE_SEPIA,
-            CameraMetadata.CONTROL_EFFECT_MODE_AQUA, CameraMetadata.CONTROL_EFFECT_MODE_POSTERIZE, CameraMetadata.CONTROL_EFFECT_MODE_NEGATIVE).filter { it in avail }
+    /** The live filter is a colour matrix on the viewfinder itself (the camera's own effect modes are missing on many phones). */
+    private fun applyFilterPreview() {
+        val m = CameraFx.filterMatrix(effectIdx)
+        tv.setLayerPaint(Paint().apply { if (m != null) colorFilter = android.graphics.ColorMatrixColorFilter(m) })
+    }
+
+    private fun updateLevelSensor() {
+        val sm = getSystemService(android.hardware.SensorManager::class.java)
+        sm.unregisterListener(levelListener)
+        levelView.visibility = if (levelOn) View.VISIBLE else View.GONE
+        if (!levelOn) return
+        val sensor = sm.getDefaultSensor(android.hardware.Sensor.TYPE_GRAVITY) ?: sm.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER)
+        if (sensor == null) { Toast.makeText(this, "No tilt sensor on this phone", Toast.LENGTH_SHORT).show(); levelOn = false; levelView.visibility = View.GONE; paintTools(); return }
+        sm.registerListener(levelListener, sensor, android.hardware.SensorManager.SENSOR_DELAY_UI)
     }
 
     private fun paintTools() {
         fun on(v: TextView, active: Boolean) { v.background = shape(if (active) p.accent else 0x33FFFFFF, 16); v.setTextColor(if (active) p.onAccent else 0xFFFFFFFF.toInt()) }
-        on(toolGrid, gridOn); on(toolHdr, hdrOn); on(toolFilter, effectIdx > 0)
-        val names = mapOf(CameraMetadata.CONTROL_EFFECT_MODE_MONO to "Mono", CameraMetadata.CONTROL_EFFECT_MODE_SEPIA to "Sepia",
-            CameraMetadata.CONTROL_EFFECT_MODE_AQUA to "Aqua", CameraMetadata.CONTROL_EFFECT_MODE_POSTERIZE to "Poster", CameraMetadata.CONTROL_EFFECT_MODE_NEGATIVE to "Negative")
-        toolFilter.text = effectList().getOrNull(effectIdx)?.let { names[it] } ?: "Filter"
+        on(toolGrid, gridOn); on(toolHdr, hdrOn); on(toolFilter, effectIdx > 0); on(toolLevel, levelOn)
+        toolFilter.text = CameraFx.filterNames[effectIdx]
         gridView.visibility = if (gridOn) View.VISIBLE else View.GONE
     }
 
@@ -548,7 +574,7 @@ class CameraActivity : Activity() {
         val scenes = c.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
         if (hdrOn && scenes?.contains(CameraMetadata.CONTROL_SCENE_MODE_HDR) == true) {
             b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_USE_SCENE_MODE); b.set(CaptureRequest.CONTROL_SCENE_MODE, CameraMetadata.CONTROL_SCENE_MODE_HDR)
-        } else effectList().getOrNull(effectIdx)?.takeIf { it != CameraMetadata.CONTROL_EFFECT_MODE_OFF }?.let { b.set(CaptureRequest.CONTROL_EFFECT_MODE, it) }
+        }
         if (!still) focusRect?.let {
             if ((c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0) b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it))
             if ((c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0) b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it))
@@ -721,27 +747,38 @@ class CameraActivity : Activity() {
         if (ok && uri != null) showThumb(uri)
     }
 
-    private fun shoot() {
-        val cam = camera ?: return; val s = session ?: return; val r = reader ?: return
+    private fun stillBuilder(cam: CameraDevice, r: ImageReader): CaptureRequest.Builder {
         val c = chars
+        return cam.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+            addTarget(r.surface)
+            set(CaptureRequest.CONTROL_AF_MODE, afMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE))
+            set(CaptureRequest.JPEG_QUALITY, 97.toByte())
+            // Best noise reduction and sharpening when the camera supports them (the default is a fast, softer pass).
+            if (c?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)?.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) == true)
+                set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+            if (c?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)?.contains(CaptureRequest.EDGE_MODE_HIGH_QUALITY) == true)
+                set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
+            set(CaptureRequest.CONTROL_AE_MODE, stillAeMode())
+            if (flashMode == 0 && hasFlash()) set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+            set(CaptureRequest.JPEG_ORIENTATION, c?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90)
+            cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
+            stabilize(this, false)
+            applyCommon(this, true)
+        }
+    }
+
+    private fun hardwareHdr() = chars?.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)?.contains(CameraMetadata.CONTROL_SCENE_MODE_HDR) == true
+
+    private fun shoot() {
+        val c = chars
+        val range = c?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+        if (hdrOn && mode == 0 && !hardwareHdr() && range != null && range.upper > 0 && range.lower < 0 && hdrFrames == null) shootHdr() else shootOnce()
+    }
+
+    private fun shootOnce() {
+        val cam = camera ?: return; val s = session ?: return; val r = reader ?: return
         try {
-            val b = cam.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                addTarget(r.surface)
-                set(CaptureRequest.CONTROL_AF_MODE, afMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE))
-                set(CaptureRequest.JPEG_QUALITY, 97.toByte())
-                // Best noise reduction and sharpening when the camera supports them (the default is a fast, softer pass).
-                if (c?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)?.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) == true)
-                    set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
-                if (c?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)?.contains(CaptureRequest.EDGE_MODE_HIGH_QUALITY) == true)
-                    set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
-                set(CaptureRequest.CONTROL_AE_MODE, stillAeMode())
-                if (flashMode == 0 && hasFlash()) set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
-                set(CaptureRequest.JPEG_ORIENTATION, chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90)
-                cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
-                stabilize(this, false)
-                applyCommon(this, true)
-            }
-            s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
+            s.capture(stillBuilder(cam, r).build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) { toast("Photo failed, try again") }
             }, handler)
             // This runs on the camera thread, views may only be touched on the UI thread.
@@ -749,7 +786,56 @@ class CameraActivity : Activity() {
         } catch (_: Exception) { toast("Photo failed, try again") }
     }
 
+    /** HDR for cameras without an HDR mode: a quick burst of a dark, a normal and a bright frame, merged in [CameraFx.fuseHdr]. */
+    private fun shootHdr() {
+        val cam = camera ?: return; val s = session ?: return; val r = reader ?: return
+        val range = chars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: return
+        val step = chars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat()?.takeIf { it > 0f } ?: 0.33f
+        val span = Math.round(2f / step)
+        try {
+            val list = ArrayList<CaptureRequest>()
+            for (m in intArrayOf(-1, 0, 1)) {
+                val b = stillBuilder(cam, r)
+                val base = b.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION) ?: 0
+                b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, (base + m * span).coerceIn(range.lower, range.upper))
+                list.add(b.build())
+            }
+            hdrFrames = ArrayList()
+            s.captureBurst(list, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) { hdrFrames = null; toast("HDR failed, try again") }
+            }, handler)
+            toast("HDR: hold still")
+            runOnUiThread { shutterRing.animate().scaleX(1.12f).scaleY(1.12f).setDuration(90).withEndAction { shutterRing.animate().scaleX(1f).scaleY(1f).setDuration(120).start() }.start() }
+        } catch (_: Exception) { hdrFrames = null; shootOnce() }
+    }
+
+    /** Every JPEG the camera delivers comes here: normal photos are saved, HDR frames are collected until all three are in. */
+    private fun onJpeg(bytes: ByteArray) {
+        val frames = hdrFrames
+        if (frames == null) { save(bytes); return }
+        frames.add(bytes)
+        if (frames.size < 3) return
+        hdrFrames = null
+        val all = ArrayList(frames)
+        toast("HDR: merging…")
+        Thread {
+            val out = try { CameraFx.fuseHdr(all, CameraFx.filterMatrix(effectIdx)) } catch (_: Throwable) { null }
+            if (out != null) store(out, true) else { toast("HDR failed, saved a normal photo"); save(all[1]) }
+        }.start()
+    }
+
     private fun save(bytes: ByteArray) {
+        val m = CameraFx.filterMatrix(effectIdx)
+        if (m != null) {
+            val f = try { CameraFx.filterJpeg(bytes, m) } catch (_: Throwable) { null }
+            if (f != null) { store(f, true); return }
+        }
+        store(bytes, false)
+    }
+
+    /** Writes a JPEG to DCIM/Camera; [upright] is true when its pixels are already turned the right way up (no EXIF rotation). */
+    private fun store(bytes: ByteArray, upright: Boolean) {
         val name = "AOS_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date()) + ".jpg"
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, name); put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
@@ -760,15 +846,15 @@ class CameraActivity : Activity() {
         try { contentResolver.openOutputStream(uri)?.use { it.write(bytes) } } catch (_: Exception) { toast("Could not save the photo"); return }
         lastUri = uri
         runOnUiThread { Toast.makeText(this, "Saved to DCIM/Camera", Toast.LENGTH_SHORT).show() }
-        showThumb(uri, bytes)
+        showThumb(uri, bytes, upright)
     }
 
     /** The gallery thumbnail, upright: the system thumbnail honours the photo's rotation, which a plain decode of the JPEG does not. */
-    private fun showThumb(uri: android.net.Uri, jpeg: ByteArray? = null) {
+    private fun showThumb(uri: android.net.Uri, jpeg: ByteArray? = null, upright: Boolean = false) {
         val bmp = try { contentResolver.loadThumbnail(uri, Size(320, 320), null) } catch (_: Exception) {
             jpeg?.let {
                 val raw = BitmapFactory.decodeByteArray(it, 0, it.size, BitmapFactory.Options().apply { inSampleSize = 8 })
-                val deg = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+                val deg = if (upright) 0 else chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
                 if (raw == null) null else android.graphics.Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, android.graphics.Matrix().apply { postRotate(deg.toFloat()) }, true)
             }
         }

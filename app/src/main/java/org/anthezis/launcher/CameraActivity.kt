@@ -106,6 +106,18 @@ class CameraActivity : Activity() {
     private var evValue = 0.5f                 // 0..1, 0.5 = no exposure compensation
     private var focusRect: android.hardware.camera2.params.MeteringRectangle? = null
     private var proIso = 0.25f
+    private var proAuto = true                 // exposure follows the camera until a slider is touched (the sliders then show what it chose)
+    private var proFocusManual = false
+    private var proFocus = 0.5f
+    @Volatile private var measuredIso = 0
+    @Volatile private var measuredNs = 0L
+    private var lastProUi = 0L
+    private lateinit var isoBar: SegmentedBar
+    private lateinit var shutterBar: SegmentedBar
+    private lateinit var focusBar: SegmentedBar
+    private lateinit var focusRow: LinearLayout
+    private lateinit var proFocusText: TextView
+    private lateinit var proAutoChip: TextView
     private var proShutter = 0.45f
     private lateinit var proLabel: TextView
     private lateinit var gridView: View
@@ -202,21 +214,24 @@ class CameraActivity : Activity() {
             gravity = Gravity.CENTER
             for (v in listOf(toolGrid, toolHdr, toolFilter, toolLevel, toolClean)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(3); marginEnd = dp(3) })
         }
-        // Pro mode: manual ISO and shutter speed.
-        proIsoText = label("ISO", 12f, 0xFFFFFFFF.toInt(), true)
-        proShutterText = label("Shutter", 12f, 0xFFFFFFFF.toInt(), true)
+        // Pro mode: manual ISO, shutter speed and focus. It floats over the bottom of the viewfinder, so the controls below keep their place.
+        proIsoText = label("ISO", 12f, 0xFFFFFFFF.toInt(), true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
+        proShutterText = label("Shutter", 12f, 0xFFFFFFFF.toInt(), true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
+        proFocusText = label("AF", 12f, 0xFFFFFFFF.toInt(), true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
+        isoBar = SegmentedBar(this, p, 14) { v -> leaveAuto(); proIso = v; paintPro(); updatePreview() }
+        shutterBar = SegmentedBar(this, p, 14) { v -> leaveAuto(); proShutter = v; paintPro(); updatePreview() }
+        focusBar = SegmentedBar(this, p, 14) { v -> proFocusManual = true; proFocus = v; paintPro(); updatePreview() }
+        proAutoChip = tool("AUTO") { proAuto = true; proFocusManual = false; paintPro(); updatePreview() }
+        fun row(t: TextView, bar: SegmentedBar) = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(t, LinearLayout.LayoutParams(dp(84), -2)); addView(bar, LinearLayout.LayoutParams(0, dp(28), 1f))
+        }
+        focusRow = row(proFocusText, focusBar)
         proBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; visibility = View.GONE; setPadding(dp(24), dp(4), dp(24), dp(4))
-            addView(LinearLayout(this@CameraActivity).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                addView(proIsoText, LinearLayout.LayoutParams(dp(78), -2))
-                addView(SegmentedBar(this@CameraActivity, p, 14) { v -> proIso = v; paintPro(); updatePreview() }.also { it.value = proIso }, LinearLayout.LayoutParams(0, dp(30), 1f))
-            })
-            addView(LinearLayout(this@CameraActivity).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                addView(proShutterText, LinearLayout.LayoutParams(dp(78), -2))
-                addView(SegmentedBar(this@CameraActivity, p, 14) { v -> proShutter = v; paintPro(); updatePreview() }.also { it.value = proShutter }, LinearLayout.LayoutParams(0, dp(30), 1f))
-            })
+            orientation = LinearLayout.VERTICAL; visibility = View.GONE; setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = shape(0x88000000.toInt(), 16)
+            addView(row(proIsoText, isoBar)); addView(row(proShutterText, shutterBar)); addView(focusRow)
+            addView(proAutoChip, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(4); gravity = Gravity.CENTER_HORIZONTAL })
         }
         gridView = object : View(this) {
             private val line = android.graphics.Paint().apply { color = 0x66FFFFFF; strokeWidth = resources.displayMetrics.density }
@@ -266,6 +281,7 @@ class CameraActivity : Activity() {
         val finder = FrameLayout(this).apply {
             addView(tv, FrameLayout.LayoutParams(-1, -1))
             addView(zoomPill, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(14) })
+            addView(proBox, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { bottomMargin = dp(64); marginStart = dp(10); marginEnd = dp(10) })
             addView(countdown, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
             addView(gridView, FrameLayout.LayoutParams(-1, -1))
             addView(faceOverlay, FrameLayout.LayoutParams(-1, -1))
@@ -278,7 +294,6 @@ class CameraActivity : Activity() {
             addView(top, LinearLayout.LayoutParams(-1, dp(64)))
             addView(finder, LinearLayout.LayoutParams(w, viewH))
             addView(tools, LinearLayout.LayoutParams(-1, dp(40)).apply { topMargin = dp(6) })
-            addView(proBox, LinearLayout.LayoutParams(-1, -2))
             addView(modes, LinearLayout.LayoutParams(-1, dp(46)))
             addView(View(this@CameraActivity), LinearLayout.LayoutParams(-1, 0, 1f))
             addView(controls, LinearLayout.LayoutParams(-1, dp(96)))
@@ -479,6 +494,11 @@ class CameraActivity : Activity() {
     private val previewCb = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
             afState = result.get(CaptureResult.CONTROL_AF_STATE); aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+            if (mode != 2 || proAuto) {
+                result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { measuredIso = it }; result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { measuredNs = it }
+                val now = android.os.SystemClock.uptimeMillis()
+                if (mode == 2 && now - lastProUi > 200) { lastProUi = now; runOnUiThread { syncProFromAuto() } }
+            }
             if (faceMode() != null) onHardwareFaces(result.get(CaptureResult.STATISTICS_FACES))
         }
     }
@@ -636,16 +656,40 @@ class CameraActivity : Activity() {
         gridView.visibility = if (gridOn) View.VISIBLE else View.GONE
     }
 
+    private fun isoRange(): Pair<Int, Int>? = chars?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { it.lower to minOf(it.upper, 3200) }
+
+    private fun expRange(): Pair<Double, Double>? = chars?.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let {
+        maxOf(it.lower, 100_000L).toDouble() to minOf(it.upper, 250_000_000L).toDouble()
+    }
+
+    private fun minFocus() = chars?.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+
+    /** While exposure is automatic the sliders show what the camera chose, so a manual change starts from a picture that looks right. */
+    private fun syncProFromAuto() {
+        if (!proAuto) return
+        val ir = isoRange(); val er = expRange()
+        if (ir != null && measuredIso > 0) proIso = ((measuredIso - ir.first).toFloat() / (ir.second - ir.first)).coerceIn(0f, 1f)
+        if (er != null && measuredNs > 0) proShutter = (Math.log(measuredNs / er.first) / Math.log(er.second / er.first)).toFloat().coerceIn(0f, 1f)
+        paintPro()
+    }
+
+    private fun leaveAuto() { if (proAuto) { syncProFromAuto(); proAuto = false } }
+
     private fun paintPro() {
-        val r = chars?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-        val iso = r?.let { (it.lower + (minOf(it.upper, 3200) - it.lower) * proIso).toInt() }
-        proIsoText.text = "ISO " + (iso ?: "")
-        val er = chars?.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-        proShutterText.text = er?.let {
-            val lo = maxOf(it.lower, 100_000L).toDouble(); val hi = minOf(it.upper, 250_000_000L).toDouble()
-            val ns = lo * Math.pow(hi / lo, proShutter.toDouble())
+        isoBar.value = proIso; shutterBar.value = proShutter; focusBar.value = proFocus
+        val ir = isoRange()
+        val iso = ir?.let { (it.first + (it.second - it.first) * proIso).toInt() }
+        proIsoText.text = (if (proAuto) "ISO A " else "ISO ") + (iso ?: "")
+        val er = expRange()
+        proShutterText.text = (if (proAuto) "A " else "") + (er?.let {
+            val ns = it.first * Math.pow(it.second / it.first, proShutter.toDouble())
             if (ns >= 1e9 / 2) "%.1f s".format(Locale.US, ns / 1e9) else "1/" + Math.round(1e9 / ns)
-        } ?: "Shutter"
+        } ?: "Shutter")
+        val mf = minFocus()
+        focusRow.visibility = if (mf > 0f) View.VISIBLE else View.GONE
+        proFocusText.text = if (!proFocusManual) "AF" else if (proFocus < 0.02f) "MF ∞" else "MF %.1f m".format(Locale.US, 1f / (proFocus * mf))
+        proAutoChip.background = shape(if (proAuto && !proFocusManual) p.accent else 0x33FFFFFF, 16)
+        proAutoChip.setTextColor(if (proAuto && !proFocusManual) p.onAccent else 0xFFFFFFFF.toInt())
     }
 
     /** Tap to focus: a ring where you tapped, the camera meters and focuses there, and an exposure slider appears at the side. */
@@ -680,7 +724,12 @@ class CameraActivity : Activity() {
     /** Settings shared by the viewfinder and the photo: exposure compensation, HDR, filter, focus point and Pro manual exposure. */
     private fun applyCommon(b: CaptureRequest.Builder, still: Boolean) {
         val c = chars ?: return
-        if (mode == 2) {
+        val mf = minFocus()
+        if (mode == 2 && proFocusManual && mf > 0f) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, proFocus * mf)   // diopters: 0 is infinity, the maximum is the closest focus
+        }
+        if (mode == 2 && !proAuto) {
             val isoR = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE); val expR = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
             if (isoR != null && expR != null) {
                 b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
@@ -712,6 +761,7 @@ class CameraActivity : Activity() {
         videoLabel.setTextColor(if (m == 1) p.accent else 0xFFFFFFFF.toInt())
         proLabel.setTextColor(if (m == 2) p.accent else 0xFFFFFFFF.toInt())
         proBox.visibility = if (m == 2) View.VISIBLE else View.GONE
+        if (m == 2) { proAuto = true; proFocusManual = false; syncProFromAuto() }
         paintPro(); updatePreview()
         shutterDisc.background = circle(if (m == 1) 0xFFE5484D.toInt() else 0xFFFFFFFF.toInt())
         if (m == 1 && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)

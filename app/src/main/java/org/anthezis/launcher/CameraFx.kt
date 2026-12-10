@@ -51,8 +51,70 @@ object CameraFx {
         }
     } catch (_: Exception) { 0 }
 
+
+    // ---- "Look": phone-style processing (local tone mapping, S-curve, colour-noise smoothing in the shadows) --------------------
+
+    @Volatile var lookOn = true
+
+    private fun smooth(a: Float, b: Float, x: Float): Float { val t = ((x - a) / (b - a)).coerceIn(0f, 1f); return t * t * (3f - 2f * t) }
+
+    /** Returns a new bitmap: dark areas lifted and cleaned of colour speckle, bright areas held back, gentle contrast and colour. */
+    fun look(src: Bitmap): Bitmap {
+        val w = src.width; val h = src.height
+        val sw = max(2, w / 12); val sh = max(2, h / 12)
+        val sm = Bitmap.createScaledBitmap(src, sw, sh, true)
+        val sp = IntArray(sw * sh); sm.getPixels(sp, 0, sw, 0, 0, sw, sh); if (sm !== src) sm.recycle()
+        val n = sw * sh
+        val sr = FloatArray(n) { ((sp[it] shr 16) and 255) / 255f }
+        val sg = FloatArray(n) { ((sp[it] shr 8) and 255) / 255f }
+        val sb = FloatArray(n) { (sp[it] and 255) / 255f }
+        val tmp = FloatArray(n)
+        blur(sr, sw, sh, 1, tmp); blur(sg, sw, sh, 1, tmp); blur(sb, sw, sh, 1, tmp)
+        val sy = FloatArray(n) { 0.299f * sr[it] + 0.587f * sg[it] + 0.114f * sb[it] }
+        val base = sy.copyOf(); blur(base, sw, sh, 3, tmp); blur(base, sw, sh, 3, tmp)
+        val x0 = IntArray(w); val x1 = IntArray(w); val xt = FloatArray(w)
+        for (x in 0 until w) {
+            val f = ((x + 0.5f) * sw / w - 0.5f).coerceIn(0f, sw - 1f)
+            x0[x] = f.toInt(); x1[x] = minOf(sw - 1, x0[x] + 1); xt[x] = f - x0[x]
+        }
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val row = IntArray(w)
+        for (y in 0 until h) {
+            src.getPixels(row, 0, w, 0, y, w, 1)
+            val fy = ((y + 0.5f) * sh / h - 0.5f).coerceIn(0f, sh - 1f)
+            val y0 = fy.toInt(); val y1 = minOf(sh - 1, y0 + 1); val yt = fy - y0
+            for (x in 0 until w) {
+                val a = y0 * sw + x0[x]; val b = y0 * sw + x1[x]; val c = y1 * sw + x0[x]; val d = y1 * sw + x1[x]
+                val tx = xt[x]
+                fun at(m: FloatArray): Float { val top = m[a] + (m[b] - m[a]) * tx; val bot = m[c] + (m[d] - m[c]) * tx; return top + (bot - top) * yt }
+                val bs = at(base)
+                val px = row[x]
+                val r = ((px shr 16) and 255) / 255f; val g = ((px shr 8) and 255) / 255f; val bl = (px and 255) / 255f
+                val ly = 0.299f * r + 0.587f * g + 0.114f * bl
+                val gl = Math.pow((0.5f / (bs + 0.08f)).toDouble(), 0.25).toFloat().coerceIn(0.82f, 1.5f)
+                val y1v = (ly * gl).coerceIn(0f, 1f)
+                val y2 = y1v + 0.25f * (y1v * y1v * (3f - 2f * y1v) - y1v)
+                val gain = (y2 / max(ly, 0.004f)).coerceAtMost(4f)
+                val wgt = 0.65f * (1f - smooth(0.08f, 0.45f, ly))
+                val sY = at(sy)
+                var cr = r - ly; var cg = g - ly; var cb = bl - ly
+                cr += ((at(sr) - sY) - cr) * wgt; cg += ((at(sg) - sY) - cg) * wgt; cb += ((at(sb) - sY) - cb) * wgt
+                cr *= 1.1f; cg *= 1.1f; cb *= 1.1f
+                val ro = ((ly + cr) * gain).coerceIn(0f, 1f); val go = ((ly + cg) * gain).coerceIn(0f, 1f); val bo = ((ly + cb) * gain).coerceIn(0f, 1f)
+                row[x] = (255 shl 24) or ((ro * 255f + 0.5f).toInt() shl 16) or ((go * 255f + 0.5f).toInt() shl 8) or (bo * 255f + 0.5f).toInt()
+            }
+            out.setPixels(row, 0, w, 0, y, w, 1)
+        }
+        return out
+    }
+
     /** Draws [src] turned upright by [deg] through the colour matrix and returns it as a JPEG (the pixels are rotated, so it carries no EXIF turn). */
     fun render(src: Bitmap, deg: Int, cm: ColorMatrix?): ByteArray {
+        val lit = if (lookOn) try { look(src) } catch (_: Throwable) { null } else null
+        try { return renderRaw(lit ?: src, deg, cm) } finally { lit?.recycle() }
+    }
+
+    private fun renderRaw(src: Bitmap, deg: Int, cm: ColorMatrix?): ByteArray {
         val swap = deg == 90 || deg == 270
         val rw = if (swap) src.height else src.width
         val rh = if (swap) src.width else src.height
@@ -67,7 +129,7 @@ object CameraFx {
         return bos.toByteArray()
     }
 
-    fun filterJpeg(bytes: ByteArray, cm: ColorMatrix): ByteArray? {
+    fun filterJpeg(bytes: ByteArray, cm: ColorMatrix?): ByteArray? {
         val b = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, b)
         var s = 1

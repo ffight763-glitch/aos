@@ -104,6 +104,7 @@ class CameraActivity : Activity() {
     @Volatile private var lastFaces: List<android.graphics.RectF> = emptyList()
     @Volatile private var lastFacesAt = 0L
     private lateinit var toolClean: TextView
+    private lateinit var toolLook: TextView
     @Volatile private var hdrFrames: MutableList<ByteArray>? = null
     private lateinit var levelView: LevelView
     private lateinit var toolLevel: TextView
@@ -222,10 +223,14 @@ class CameraActivity : Activity() {
             cleanOn = !cleanOn; paintTools()
             if (cleanOn) Toast.makeText(this, "Clean: 5 shots over 2 s, people who move out of the frame disappear. Best on a tripod or a steady hand", Toast.LENGTH_LONG).show()
         }
+        toolLook = tool("Look") {
+            CameraFx.lookOn = !CameraFx.lookOn; paintTools()
+            Toast.makeText(this, if (CameraFx.lookOn) "Look on: phone-style tones, brighter shadows, less colour noise" else "Look off: photo as the camera made it", Toast.LENGTH_SHORT).show()
+        }
         wbChip = tool("WB Auto") { wbIdx = (wbIdx + 1) % wbModes().size; paintWb(); updatePreview() }
         val tools = LinearLayout(this).apply {
             gravity = Gravity.CENTER
-            for (v in listOf(toolGrid, toolHdr, toolFilter, toolLevel, toolClean, toolStab)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(3); marginEnd = dp(3) })
+            for (v in listOf(toolGrid, toolHdr, toolFilter, toolLevel, toolClean, toolLook, toolStab)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(3); marginEnd = dp(3) })
         }
         // Pro mode: manual ISO, shutter speed and focus. It floats over the bottom of the viewfinder, so the controls below keep their place.
         proIsoText = label("ISO", 12f, 0xFFFFFFFF.toInt(), true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
@@ -691,9 +696,9 @@ class CameraActivity : Activity() {
 
     private fun paintTools() {
         fun on(v: TextView, active: Boolean) { v.background = shape(if (active) p.accent else 0x33FFFFFF, 16); v.setTextColor(if (active) p.onAccent else 0xFFFFFFFF.toInt()) }
-        on(toolGrid, gridOn); on(toolHdr, hdrOn); on(toolFilter, effectIdx > 0); on(toolLevel, levelOn); on(toolClean, cleanOn); on(toolStab, stabOn)
+        on(toolGrid, gridOn); on(toolHdr, hdrOn); on(toolFilter, effectIdx > 0); on(toolLevel, levelOn); on(toolClean, cleanOn); on(toolLook, CameraFx.lookOn); on(toolStab, stabOn)
         val vid = mode == 1
-        for (v in listOf(toolHdr, toolFilter, toolClean)) v.visibility = if (vid) View.GONE else View.VISIBLE
+        for (v in listOf(toolHdr, toolFilter, toolClean, toolLook)) v.visibility = if (vid) View.GONE else View.VISIBLE
         toolStab.visibility = if (vid) View.VISIBLE else View.GONE
         toolFilter.text = CameraFx.filterNames[effectIdx]
         gridView.visibility = if (gridOn) View.VISIBLE else View.GONE
@@ -1207,9 +1212,12 @@ class CameraActivity : Activity() {
 
     private fun save(bytes: ByteArray) {
         val m = CameraFx.filterMatrix(effectIdx)
-        if (m != null) {
-            val f = try { CameraFx.filterJpeg(bytes, m) } catch (_: Throwable) { null }
-            if (f != null) { store(f, true); return }
+        if (m != null || CameraFx.lookOn) {
+            Thread {
+                val f = try { CameraFx.filterJpeg(bytes, m) } catch (_: Throwable) { null }
+                if (f != null) store(f, true) else store(bytes, false)
+            }.start()
+            return
         }
         store(bytes, false)
     }

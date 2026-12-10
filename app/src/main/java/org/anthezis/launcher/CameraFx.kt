@@ -7,6 +7,7 @@ import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.RectF
 import android.media.ExifInterface
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -211,5 +212,73 @@ object CameraFx {
         // A little punch back: fusion flattens contrast and colour.
         val cm = ColorMatrix().apply { setSaturation(1.12f); postConcat(contrast(1.08f)); if (userCm != null) postConcat(userCm) }
         return try { render(bmp, exifDegrees(frames[1]), cm) } finally { bmp.recycle() }
+    }
+
+    // ---- Clean shot: people who move through the frame disappear -----------------------------------------------------------
+
+    private fun median(t: IntArray): Int {
+        for (i in 1 until t.size) { val v = t[i]; var j = i - 1; while (j >= 0 && t[j] > v) { t[j + 1] = t[j]; j-- }; t[j + 1] = v }
+        return t[t.size / 2]
+    }
+
+    /** A rectangle in the upright picture (0..1) expressed in the sensor-oriented pixels of the JPEG, which EXIF says to turn by [deg]. */
+    private fun toDecoded(r: RectF, deg: Int): RectF = when (deg) {
+        90 -> RectF(r.top, 1f - r.right, r.bottom, 1f - r.left)
+        270 -> RectF(1f - r.bottom, r.left, 1f - r.top, r.right)
+        180 -> RectF(1f - r.right, 1f - r.bottom, 1f - r.left, 1f - r.top)
+        else -> r
+    }
+
+    /**
+     * Several shots of the same scene a moment apart: every pixel takes the median of the shots, so whatever was only in one or two
+     * of them (people walking past) vanishes and the empty background shows. [protect] (0..1, upright) is the main person, which is
+     * taken from the middle shot instead so they are not smeared. People who stand still in every shot cannot be removed this way.
+     */
+    fun cleanMedian(frames: List<ByteArray>, protect: RectF?, userCm: ColorMatrix?): ByteArray? {
+        val k = frames.size
+        if (k < 3) return null
+        val ref = k / 2
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(frames[0], 0, frames[0].size, bounds)
+        var sample = 1
+        while ((bounds.outWidth / sample) * (bounds.outHeight / sample) > 4_000_000) sample *= 2
+        var w = 0; var h = 0
+        val px = ArrayList<IntArray>()
+        for (f in frames) {
+            val bmp = BitmapFactory.decodeByteArray(f, 0, f.size, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
+            if (w == 0) { w = bmp.width; h = bmp.height }
+            if (bmp.width != w || bmp.height != h) { bmp.recycle(); return null }
+            val a = IntArray(w * h); bmp.getPixels(a, 0, w, 0, 0, w, h); bmp.recycle(); px.add(a)
+        }
+        val lum = px.map { lumaOf(it) }
+        val shifts = Array(k) { if (it == ref) intArrayOf(0, 0) else shiftTo(lum[it], lum[ref], w, h) }
+        val deg = exifDegrees(frames[ref])
+        val pr = protect?.let { toDecoded(it, deg) }
+        val feather = max(4f, w * 0.03f)
+        val out = IntArray(w * h)
+        val tr = IntArray(k); val tg = IntArray(k); val tb = IntArray(k)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val i = y * w + x
+                val rc = px[ref][i]
+                var alpha = 0f
+                if (pr != null) {
+                    val dx = max(max(pr.left * w - x, x - pr.right * w), 0f); val dy = max(max(pr.top * h - y, y - pr.bottom * h), 0f)
+                    alpha = (1f - Math.sqrt((dx * dx + dy * dy).toDouble()).toFloat() / feather).coerceIn(0f, 1f)
+                }
+                if (alpha >= 1f) { out[i] = rc; continue }
+                for (j in 0 until k) {
+                    val c = px[j][(y + shifts[j][1]).coerceIn(0, h - 1) * w + (x + shifts[j][0]).coerceIn(0, w - 1)]
+                    tr[j] = (c shr 16) and 255; tg[j] = (c shr 8) and 255; tb[j] = c and 255
+                }
+                var r8 = median(tr); var g8 = median(tg); var b8 = median(tb)
+                if (alpha > 0f) {
+                    r8 = (r8 + ((rc shr 16 and 255) - r8) * alpha).toInt(); g8 = (g8 + ((rc shr 8 and 255) - g8) * alpha).toInt(); b8 = (b8 + ((rc and 255) - b8) * alpha).toInt()
+                }
+                out[i] = (255 shl 24) or (r8 shl 16) or (g8 shl 8) or b8
+            }
+        }
+        val bmp = Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+        return try { render(bmp, deg, userCm) } finally { bmp.recycle() }
     }
 }

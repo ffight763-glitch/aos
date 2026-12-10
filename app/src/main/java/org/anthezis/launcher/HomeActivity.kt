@@ -394,16 +394,18 @@ class HomeActivity : Activity() {
 
     private fun openDrawer() {
         sceneFx?.stop()   // the drawer covers the scene: no need to draw it
-        // Bottom sheet: the home stays behind it, blurred (Blur & Glass on) and dimmed; the sheet slides up over it.
-        blurHome(true)
-        drawer.animate().cancel(); drawer.alpha = 1f; drawer.translationY = 0f; drawer.visibility = View.VISIBLE
-        appDrawer.slideIn(Fx.dur(if (Fx.on(this, "spring")) 460L else 340L), Fx.settle(this))
+        homeLayers(0f)
+        wallpaperFx(true)
+        drawer.alpha = 0f; drawer.translationY = dp(40).toFloat(); drawer.visibility = View.VISIBLE
+        drawer.animate().alpha(1f).translationY(0f).setDuration(if (Fx.on(this, "spring")) Fx.dur(420) else Motion.NORMAL).setInterpolator(Fx.settle(this)).start()
     }
 
     private fun closeDrawer() {
         sceneFx?.start()
-        blurHome(false)
-        appDrawer.slideOut(Fx.dur(260L)) { drawer.visibility = View.GONE }
+        homeLayers(1f)
+        wallpaperFx(false)
+        drawer.animate().alpha(0f).translationY(dp(40).toFloat()).setDuration(Motion.FAST).setInterpolator(Motion.easeOut)
+            .withEndAction { drawer.visibility = View.GONE }.start()
     }
 
     private val wallpapers = AosStyles.all.map { it.id to "AOS ${it.name}" }

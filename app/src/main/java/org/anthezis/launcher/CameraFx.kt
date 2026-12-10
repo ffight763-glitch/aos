@@ -2,11 +2,13 @@ package org.anthezis.launcher
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
 import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.media.ExifInterface
 import java.io.ByteArrayInputStream
@@ -280,5 +282,72 @@ object CameraFx {
         }
         val bmp = Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
         return try { render(bmp, deg, userCm) } finally { bmp.recycle() }
+    }
+
+    // ---- Night / noise: average several shots ------------------------------------------------------------------------------------
+
+    /**
+     * Averages several shots of the same scene (lined up first): the picture stays the same and the noise drops by about the square
+     * root of the number of shots. Works strip by strip at full resolution, so it needs little memory.
+     */
+    fun stackMean(frames: List<ByteArray>, userCm: ColorMatrix?): ByteArray? {
+        val k = frames.size
+        if (k < 2) return null
+        val ref = k / 2
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(frames[ref], 0, frames[ref].size, bounds)
+        val w = bounds.outWidth; val h = bounds.outHeight
+        if (w <= 0 || h <= 0) return null
+        var sample = 1
+        while ((w / sample) * (h / sample) > 900_000) sample *= 2
+        var sw = 0; var sh = 0
+        val lum = ArrayList<ByteArray>()
+        for (f in frames) {
+            val bmp = BitmapFactory.decodeByteArray(f, 0, f.size, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
+            if (sw == 0) { sw = bmp.width; sh = bmp.height }
+            if (bmp.width != sw || bmp.height != sh) { bmp.recycle(); return null }
+            val a = IntArray(sw * sh); bmp.getPixels(a, 0, sw, 0, 0, sw, sh); bmp.recycle(); lum.add(lumaOf(a))
+        }
+        val scale = w.toFloat() / sw
+        val shifts = Array(k) {
+            if (it == ref) intArrayOf(0, 0) else shiftTo(lum[it], lum[ref], sw, sh).let { s -> intArrayOf((s[0] * scale).roundToInt(), (s[1] * scale).roundToInt()) }
+        }
+        val decoders = frames.map { BitmapRegionDecoder.newInstance(it, 0, it.size) }
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val strip = 192
+        val sr = IntArray(w * strip); val sg = IntArray(w * strip); val sb = IntArray(w * strip); val cnt = ByteArray(w * strip)
+        val row = IntArray(w * strip)
+        var y0 = 0
+        try {
+            while (y0 < h) {
+                val y1 = minOf(h, y0 + strip); val hh = y1 - y0
+                java.util.Arrays.fill(sr, 0); java.util.Arrays.fill(sg, 0); java.util.Arrays.fill(sb, 0); java.util.Arrays.fill(cnt, 0)
+                for (j in 0 until k) {
+                    val dx = shifts[j][0]; val dy = shifts[j][1]
+                    val l = max(0, dx); val r = minOf(w, w + dx); val t = max(0, y0 + dy); val bt = minOf(h, y1 + dy)
+                    if (r <= l || bt <= t) continue
+                    val rb = decoders[j].decodeRegion(Rect(l, t, r, bt), null) ?: continue
+                    val rw = rb.width; val rh = rb.height
+                    val px = IntArray(rw * rh); rb.getPixels(px, 0, rw, 0, 0, rw, rh); rb.recycle()
+                    for (yy in 0 until rh) {
+                        val oy = t + yy - dy - y0
+                        if (oy < 0 || oy >= hh) continue
+                        for (xx in 0 until rw) {
+                            val ox = l + xx - dx
+                            if (ox < 0 || ox >= w) continue
+                            val c = px[yy * rw + xx]; val i = oy * w + ox
+                            sr[i] += (c shr 16) and 255; sg[i] += (c shr 8) and 255; sb[i] += c and 255; cnt[i]++
+                        }
+                    }
+                }
+                for (i in 0 until w * hh) {
+                    val n = max(1, cnt[i].toInt())
+                    row[i] = (255 shl 24) or ((sr[i] / n) shl 16) or ((sg[i] / n) shl 8) or (sb[i] / n)
+                }
+                out.setPixels(row, 0, w, 0, y0, w, hh)
+                y0 = y1
+            }
+        } finally { decoders.forEach { it.recycle() } }
+        return try { render(out, exifDegrees(frames[ref]), userCm) } finally { out.recycle() }
     }
 }

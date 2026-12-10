@@ -91,6 +91,8 @@ class CameraActivity : Activity() {
     private var effectIdx = 0
     private var levelOn = false
     private var cleanOn = false
+    @Volatile private var stackFrames: MutableList<ByteArray>? = null
+    private var stackN = 0
     private var wbIdx = 0
     private lateinit var wbChip: TextView
     private var stabOn = true
@@ -389,7 +391,7 @@ class CameraActivity : Activity() {
         try { reader?.close() } catch (_: Exception) {}
         try { previewSurface?.release() } catch (_: Exception) {}
         session = null; camera = null; reader = null; previewSurface = null; previewTexture = null
-        afState = null; aeState = null; focusRect = null; hdrFrames = null; cleanFrames = null
+        afState = null; aeState = null; focusRect = null; hdrFrames = null; cleanFrames = null; stackFrames = null
     }
 
     private fun hasFlash() = chars?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
@@ -429,8 +431,8 @@ class CameraActivity : Activity() {
             if (id == null || c == null || map == null) { opening = false; toast("Camera unavailable"); return }
             chars = c
             preview = map.getOutputSizes(SurfaceTexture::class.java).filter { it.width * 3 == it.height * 4 && it.width <= 1920 }.maxByOrNull { it.width } ?: Size(1280, 960)
-            // Full-resolution 4:3 stills (the sharpest the sensor offers up to ~32 MP); 4:3 matches the viewfinder.
-            val jpeg = map.getOutputSizes(ImageFormat.JPEG).filter { it.width * 3 == it.height * 4 && it.width <= 6600 }.maxByOrNull { it.width } ?: Size(1280, 960)
+            // 4:3 stills of about 12 MP: the biggest sizes (30+ MP) are interpolated from the sensor and much noisier per pixel.
+            val jpeg = map.getOutputSizes(ImageFormat.JPEG).filter { it.width * 3 == it.height * 4 && it.width <= 4300 }.maxByOrNull { it.width } ?: Size(1280, 960)
             reader = ImageReader.newInstance(jpeg.width, jpeg.height, ImageFormat.JPEG, 4).apply {
                 setOnImageAvailableListener({ r -> r.acquireNextImage()?.use { img ->
                     val buf = img.planes[0].buffer; val bytes = ByteArray(buf.remaining()); buf.get(bytes); onJpeg(bytes)
@@ -1047,8 +1049,6 @@ class CameraActivity : Activity() {
             // Best noise reduction and sharpening when the camera supports them (the default is a fast, softer pass).
             if (c?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)?.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) == true)
                 set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
-            if (c?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)?.contains(CaptureRequest.EDGE_MODE_HIGH_QUALITY) == true)
-                set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
             set(CaptureRequest.CONTROL_AE_MODE, stillAeMode())
             if (flashMode == 0 && hasFlash()) set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
             set(CaptureRequest.JPEG_ORIENTATION, c?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90)
@@ -1062,6 +1062,8 @@ class CameraActivity : Activity() {
 
     private fun shoot() {
         if (cleanOn && mode == 0 && cleanFrames == null) { shootClean(); return }
+        val night = nightShots()
+        if (night > 0 && stackFrames == null && hdrFrames == null) { shootStack(night); return }
         val c = chars
         val range = c?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
         if (hdrOn && mode == 0 && !hardwareHdr() && range != null && range.upper > 0 && range.lower < 0 && hdrFrames == null) shootHdr() else shootOnce()
@@ -1098,6 +1100,32 @@ class CameraActivity : Activity() {
             }
         }
         step.run()
+    }
+
+    /** How many shots to average: more when the camera had to push the ISO up (night, indoors); 0 for a normal bright photo. */
+    private fun nightShots(): Int {
+        if (mode != 0 || hdrOn || flashMode == 2) return 0
+        val iso = measuredIso
+        return if (iso >= 1200) 7 else if (iso >= 400) 5 else 0
+    }
+
+    /** Several identical shots in a burst; [CameraFx.stackMean] lines them up and averages them, which removes most of the noise. */
+    private fun shootStack(n: Int) {
+        val cam = camera ?: return; val s = session ?: return; val r = reader ?: return
+        try {
+            val list = ArrayList<CaptureRequest>()
+            for (i in 0 until n) {
+                val b = stillBuilder(cam, r)
+                b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)   // no flash: the shots are added together instead
+                list.add(b.build())
+            }
+            stackN = n; stackFrames = ArrayList()
+            s.captureBurst(list, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) { stackFrames = null; toast("Night shot failed, try again") }
+            }, handler)
+            toast("Night: $n shots, hold still")
+            runOnUiThread { shutterRing.animate().scaleX(1.12f).scaleY(1.12f).setDuration(90).withEndAction { shutterRing.animate().scaleX(1f).scaleY(1f).setDuration(120).start() }.start() }
+        } catch (_: Exception) { stackFrames = null; shootOnce() }
     }
 
     private fun shootOnce() {
@@ -1147,6 +1175,19 @@ class CameraActivity : Activity() {
                 Thread {
                     val out = try { CameraFx.cleanMedian(all, prot, CameraFx.filterMatrix(effectIdx)) } catch (_: Throwable) { null }
                     if (out != null) store(out, true) else { toast("Clean failed, saved a normal photo"); save(all[all.size / 2]) }
+                }.start()
+            }
+            return
+        }
+        val sf = stackFrames
+        if (sf != null) {
+            sf.add(bytes)
+            if (sf.size >= stackN) {
+                stackFrames = null
+                val all = ArrayList(sf)
+                Thread {
+                    val out = try { CameraFx.stackMean(all, CameraFx.filterMatrix(effectIdx)) } catch (_: Throwable) { null }
+                    if (out != null) store(out, true) else { toast("Night merge failed, saved a normal photo"); save(all[all.size / 2]) }
                 }.start()
             }
             return

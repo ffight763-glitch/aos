@@ -63,6 +63,8 @@ object CameraFx {
     @Volatile var lookOn = true
     /** RTX: a light cinematic glow around bright lights and windows plus a little more contrast. */
     @Volatile var rtxOn = false
+    /** 0 = Vivid (the standard Look), 1 = Pro: travel-photo grade with deep blue sky, warm stone and roofs, strong detail contrast and a light vignette. */
+    @Volatile var preset = 0
 
     /** Runs [body] on row ranges split over a few threads (the phone has 8 cores; one thread used only one). */
     private fun parRows(h: Int, body: (Int, Int) -> Unit) {
@@ -419,6 +421,52 @@ object CameraFx {
         small.recycle(); tiny.recycle(); glow.recycle()
     }
 
+    /**
+     * Pro grade, in place: local contrast ("clarity") from a heavily blurred copy, blue sky pushed deeper and a touch darker,
+     * warm tones (stone, plaster, lit windows) warmer, and a light vignette.
+     */
+    private fun proGrade(img: Bitmap) {
+        val w = img.width; val h = img.height
+        val small = Bitmap.createScaledBitmap(img, max(2, w / 16), max(2, h / 16), true)
+        val blur = Bitmap.createScaledBitmap(small, w, h, true); small.recycle()
+        parRows(h) { ys, ye ->
+            val row = IntArray(w); val bl = IntArray(w)
+            for (y in ys until ye) {
+                img.getPixels(row, 0, w, 0, y, w, 1); blur.getPixels(bl, 0, w, 0, y, w, 1)
+                val vy = (y + 0.5f) / h * 2f - 1f
+                for (x in 0 until w) {
+                    val c = row[x]
+                    var r = ((c shr 16) and 255) / 255f; var g = ((c shr 8) and 255) / 255f; var b = (c and 255) / 255f
+                    val bc = bl[x]; val bly = (0.299f * ((bc shr 16) and 255) + 0.587f * ((bc shr 8) and 255) + 0.114f * (bc and 255)) / 255f
+                    var ly = 0.299f * r + 0.587f * g + 0.114f * b
+                    // clarity, fading out at the very dark and very bright ends so shadows stay clean and highlights do not clip
+                    val edge = (ly * (1f - ly) * 4f).coerceIn(0f, 1f)
+                    val ny = (ly + (ly - bly) * 0.45f * edge).coerceIn(0f, 1f)
+                    val k = ny / max(ly, 0.004f)
+                    r *= k; g *= k; b *= k; ly = ny
+                    // sky: blue clearly above red, deeper and slightly darker
+                    val blueness = ((b - r) / max(b, 0.05f) - 0.12f).coerceIn(0f, 0.5f) * 2f * ((b - g) / max(b, 0.05f) + 0.15f).coerceIn(0f, 1f)
+                    if (blueness > 0f) {
+                        val sat = 1f + 0.38f * blueness; val dim = 1f - 0.07f * blueness
+                        r = (ly + (r - ly) * sat) * dim; g = (ly + (g - ly) * sat) * dim; b = (ly + (b - ly) * sat) * dim
+                    }
+                    // warm tones: red above blue, a little warmer and richer
+                    val warm = ((r - b) / max(r, 0.05f) - 0.2f).coerceIn(0f, 0.5f) * 2f
+                    if (warm > 0f) {
+                        val sat = 1f + 0.14f * warm
+                        r = (ly + (r - ly) * sat) * (1f + 0.025f * warm); g = ly + (g - ly) * sat; b = (ly + (b - ly) * sat) * (1f - 0.03f * warm)
+                    }
+                    val vx = (x + 0.5f) / w * 2f - 1f
+                    val vig = 1f - 0.13f * ((vx * vx + vy * vy) / 2f).coerceIn(0f, 1f)
+                    r *= vig; g *= vig; b *= vig
+                    row[x] = (255 shl 24) or ((r.coerceIn(0f, 1f) * 255f + 0.5f).toInt() shl 16) or ((g.coerceIn(0f, 1f) * 255f + 0.5f).toInt() shl 8) or (b.coerceIn(0f, 1f) * 255f + 0.5f).toInt()
+                }
+                img.setPixels(row, 0, w, 0, y, w, 1)
+            }
+        }
+        blur.recycle()
+    }
+
     private fun renderRaw(src: Bitmap, deg: Int, cm: ColorMatrix?): ByteArray {
         val swap = deg == 90 || deg == 270
         val rw = if (swap) src.height else src.width
@@ -433,6 +481,7 @@ object CameraFx {
         } else cm
         if (use != null) paint.colorFilter = ColorMatrixColorFilter(use)
         Canvas(out).drawBitmap(src, mat, paint)
+        if (lookOn && preset == 1) try { proGrade(out) } catch (_: Throwable) { }
         if (rtxOn) try { rtxGlow(out) } catch (_: Throwable) { }
         var fin = out
         if (docOn) {

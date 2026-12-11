@@ -249,8 +249,16 @@ class CameraActivity : Activity() {
             if (cleanOn) Toast.makeText(this, "Clean: 5 shots over 2 s, people who move out of the frame disappear. Best on a tripod or a steady hand", Toast.LENGTH_LONG).show()
         }
         toolLook = tool("Look") {
-            CameraFx.lookOn = !CameraFx.lookOn; paintTools()
-            Toast.makeText(this, if (CameraFx.lookOn) "Look on: phone-style tones, brighter shadows, less colour noise" else "Look off: photo as the camera made it", Toast.LENGTH_SHORT).show()
+            // Look (vivid) -> Pro (travel grade) -> off
+            if (!CameraFx.lookOn) { CameraFx.lookOn = true; CameraFx.preset = 0 }
+            else if (CameraFx.preset == 0) CameraFx.preset = 1
+            else CameraFx.lookOn = false
+            paintTools()
+            Toast.makeText(this, when {
+                !CameraFx.lookOn -> "Look off: photo as the camera made it"
+                CameraFx.preset == 1 -> "Pro: deep blue sky, warm stone and roofs, strong detail, light vignette"
+                else -> "Look: phone-style tones, brighter shadows, less colour noise"
+            }, Toast.LENGTH_SHORT).show()
         }
         toolPortrait = tool("Portrait") {
             CameraFx.portraitOn = !CameraFx.portraitOn; if (CameraFx.portraitOn) CameraFx.docOn = false; paintTools()
@@ -888,7 +896,7 @@ class CameraActivity : Activity() {
 
     private fun paintTools() {
         fun on(v: TextView, active: Boolean) { v.background = shape(if (active) p.accent else 0x33FFFFFF, 16); v.setTextColor(if (active) p.onAccent else 0xFFFFFFFF.toInt()) }
-        on(toolGrid, gridOn); on(toolHdr, hdrOn); on(toolFilter, effectIdx > 0); on(toolLevel, levelOn); on(toolClean, cleanOn); on(toolLook, CameraFx.lookOn); on(toolPeople, peopleOn); on(toolPortrait, CameraFx.portraitOn); on(toolDoc, CameraFx.docOn); on(toolRtx, CameraFx.rtxOn); on(toolRes, hiRes); toolRes.text = if (hiRes) "Max" else "12MP"; on(toolStab, stabOn)
+        on(toolGrid, gridOn); on(toolHdr, hdrOn); on(toolFilter, effectIdx > 0); on(toolLevel, levelOn); on(toolClean, cleanOn); on(toolLook, CameraFx.lookOn); toolLook.text = if (CameraFx.lookOn && CameraFx.preset == 1) "Pro" else "Look"; on(toolPeople, peopleOn); on(toolPortrait, CameraFx.portraitOn); on(toolDoc, CameraFx.docOn); on(toolRtx, CameraFx.rtxOn); on(toolRes, hiRes); toolRes.text = if (hiRes) "Max" else "12MP"; on(toolStab, stabOn)
         val vid = mode == 1
         for (v in listOf(toolHdr, toolFilter, toolClean, toolLook, toolPeople, toolPortrait, toolDoc, toolRtx, toolRes)) v.visibility = if (vid) View.GONE else View.VISIBLE
         toolStab.visibility = if (vid) View.VISIBLE else View.GONE

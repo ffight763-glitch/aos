@@ -61,6 +61,18 @@ object CameraFx {
 
     @Volatile var lookOn = true
 
+    /** Runs [body] on row ranges split over a few threads (the phone has 8 cores; one thread used only one). */
+    private fun parRows(h: Int, body: (Int, Int) -> Unit) {
+        val n = minOf(3, Runtime.getRuntime().availableProcessors()).coerceAtLeast(1)
+        val chunk = (h + n - 1) / n
+        val err = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val ts = (0 until n).map { i ->
+            Thread { try { val a = i * chunk; val b = minOf(h, a + chunk); if (a < b) body(a, b) } catch (t: Throwable) { err.set(t) } }.also { it.start() }
+        }
+        ts.forEach { it.join() }
+        err.get()?.let { throw it }
+    }
+
     private fun smooth(a: Float, b: Float, x: Float): Float { val t = ((x - a) / (b - a)).coerceIn(0f, 1f); return t * t * (3f - 2f * t) }
 
     /** Returns a new bitmap: dark areas lifted and cleaned of colour speckle, bright areas held back, gentle contrast and colour. */
@@ -83,8 +95,9 @@ object CameraFx {
             x0[x] = f.toInt(); x1[x] = minOf(sw - 1, x0[x] + 1); xt[x] = f - x0[x]
         }
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        parRows(h) { ys, ye ->
         val row = IntArray(w)
-        for (y in 0 until h) {
+        for (y in ys until ye) {
             src.getPixels(row, 0, w, 0, y, w, 1)
             val fy = ((y + 0.5f) * sh / h - 0.5f).coerceIn(0f, sh - 1f)
             val y0 = fy.toInt(); val y1 = minOf(sh - 1, y0 + 1); val yt = fy - y0
@@ -110,6 +123,7 @@ object CameraFx {
             }
             out.setPixels(row, 0, w, 0, y, w, 1)
         }
+        }
         return out
     }
 
@@ -124,23 +138,25 @@ object CameraFx {
     fun sharpen(src: Bitmap, amount: Float): Bitmap {
         val w = src.width; val h = src.height
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        var prev = IntArray(w); var cur = IntArray(w); var next = IntArray(w)
-        val res = IntArray(w)
-        src.getPixels(cur, 0, w, 0, 0, w, 1); System.arraycopy(cur, 0, prev, 0, w)
         fun lum(c: Int) = 0.299f * ((c shr 16) and 255) + 0.587f * ((c shr 8) and 255) + 0.114f * (c and 255)
-        for (y in 0 until h) {
-            if (y + 1 < h) src.getPixels(next, 0, w, 0, y + 1, w, 1) else System.arraycopy(cur, 0, next, 0, w)
-            for (x in 0 until w) {
-                val c = cur[x]; val l = lum(c)
-                val bl = (l + lum(cur[max(0, x - 1)]) + lum(cur[minOf(w - 1, x + 1)]) + lum(prev[x]) + lum(next[x])) / 5f
-                val d = ((l - bl) * amount).coerceIn(-30f, 30f)
-                val r = (((c shr 16) and 255) + d).toInt().coerceIn(0, 255)
-                val g = (((c shr 8) and 255) + d).toInt().coerceIn(0, 255)
-                val b = ((c and 255) + d).toInt().coerceIn(0, 255)
-                res[x] = (255 shl 24) or (r shl 16) or (g shl 8) or b
+        parRows(h) { ys, ye ->
+            var prev = IntArray(w); var cur = IntArray(w); var next = IntArray(w)
+            val res = IntArray(w)
+            src.getPixels(cur, 0, w, 0, ys, w, 1); src.getPixels(prev, 0, w, 0, max(0, ys - 1), w, 1)
+            for (y in ys until ye) {
+                if (y + 1 < h) src.getPixels(next, 0, w, 0, y + 1, w, 1) else System.arraycopy(cur, 0, next, 0, w)
+                for (x in 0 until w) {
+                    val c = cur[x]; val l = lum(c)
+                    val bl = (l + lum(cur[max(0, x - 1)]) + lum(cur[minOf(w - 1, x + 1)]) + lum(prev[x]) + lum(next[x])) / 5f
+                    val dd = ((l - bl) * amount).coerceIn(-30f, 30f)
+                    val r = (((c shr 16) and 255) + dd).toInt().coerceIn(0, 255)
+                    val g = (((c shr 8) and 255) + dd).toInt().coerceIn(0, 255)
+                    val b = ((c and 255) + dd).toInt().coerceIn(0, 255)
+                    res[x] = (255 shl 24) or (r shl 16) or (g shl 8) or b
+                }
+                out.setPixels(res, 0, w, 0, y, w, 1)
+                val t = prev; prev = cur; cur = next; next = t
             }
-            out.setPixels(res, 0, w, 0, y, w, 1)
-            val t = prev; prev = cur; cur = next; next = t
         }
         return out
     }
@@ -490,42 +506,51 @@ object CameraFx {
         val shifts = Array(k) {
             if (it == ref) intArrayOf(0, 0) else shiftTo(lum[it], lum[ref], sw, sh).let { s -> intArrayOf((s[0] * scale).roundToInt(), (s[1] * scale).roundToInt()) }
         }
-        val decoders = frames.map { BitmapRegionDecoder.newInstance(it, 0, it.size) }
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val strip = 192
-        val sr = IntArray(w * strip); val sg = IntArray(w * strip); val sb = IntArray(w * strip); val cnt = ByteArray(w * strip)
-        val row = IntArray(w * strip)
-        var y0 = 0
-        try {
-            while (y0 < h) {
-                val y1 = minOf(h, y0 + strip); val hh = y1 - y0
-                java.util.Arrays.fill(sr, 0); java.util.Arrays.fill(sg, 0); java.util.Arrays.fill(sb, 0); java.util.Arrays.fill(cnt, 0)
-                for (j in 0 until k) {
-                    val dx = shifts[j][0]; val dy = shifts[j][1]
-                    val l = max(0, dx); val r = minOf(w, w + dx); val t = max(0, y0 + dy); val bt = minOf(h, y1 + dy)
-                    if (r <= l || bt <= t) continue
-                    val rb = decoders[j].decodeRegion(Rect(l, t, r, bt), null) ?: continue
-                    val rw = rb.width; val rh = rb.height
-                    val px = IntArray(rw * rh); rb.getPixels(px, 0, rw, 0, 0, rw, rh); rb.recycle()
-                    for (yy in 0 until rh) {
-                        val oy = t + yy - dy - y0
-                        if (oy < 0 || oy >= hh) continue
-                        for (xx in 0 until rw) {
-                            val ox = l + xx - dx
-                            if (ox < 0 || ox >= w) continue
-                            val c = px[yy * rw + xx]; val i = oy * w + ox
-                            sr[i] += (c shr 16) and 255; sg[i] += (c shr 8) and 255; sb[i] += c and 255; cnt[i]++
+        val nextStrip = java.util.concurrent.atomic.AtomicInteger(0)
+        val strips = (h + strip - 1) / strip
+        val err = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val workers = (0 until minOf(3, Runtime.getRuntime().availableProcessors()).coerceAtLeast(1)).map {
+            Thread {
+                var decoders: List<BitmapRegionDecoder> = emptyList()
+                try {
+                    decoders = frames.map { BitmapRegionDecoder.newInstance(it, 0, it.size) }
+                    val sr = IntArray(w * strip); val sg = IntArray(w * strip); val sb = IntArray(w * strip); val cnt = ByteArray(w * strip)
+                    val row = IntArray(w * strip)
+                    while (true) {
+                        val si = nextStrip.getAndIncrement(); if (si >= strips) break
+                        val y0 = si * strip; val y1 = minOf(h, y0 + strip); val hh = y1 - y0
+                        java.util.Arrays.fill(sr, 0); java.util.Arrays.fill(sg, 0); java.util.Arrays.fill(sb, 0); java.util.Arrays.fill(cnt, 0)
+                        for (j in 0 until k) {
+                            val dx = shifts[j][0]; val dy = shifts[j][1]
+                            val l = max(0, dx); val r = minOf(w, w + dx); val t = max(0, y0 + dy); val bt = minOf(h, y1 + dy)
+                            if (r <= l || bt <= t) continue
+                            val rb = decoders[j].decodeRegion(Rect(l, t, r, bt), null) ?: continue
+                            val rw = rb.width; val rh = rb.height
+                            val px = IntArray(rw * rh); rb.getPixels(px, 0, rw, 0, 0, rw, rh); rb.recycle()
+                            for (yy in 0 until rh) {
+                                val oy = t + yy - dy - y0
+                                if (oy < 0 || oy >= hh) continue
+                                for (xx in 0 until rw) {
+                                    val ox = l + xx - dx
+                                    if (ox < 0 || ox >= w) continue
+                                    val c = px[yy * rw + xx]; val i = oy * w + ox
+                                    sr[i] += (c shr 16) and 255; sg[i] += (c shr 8) and 255; sb[i] += c and 255; cnt[i]++
+                                }
+                            }
                         }
+                        for (i in 0 until w * hh) {
+                            val n = max(1, cnt[i].toInt())
+                            row[i] = (255 shl 24) or ((sr[i] / n) shl 16) or ((sg[i] / n) shl 8) or (sb[i] / n)
+                        }
+                        out.setPixels(row, 0, w, 0, y0, w, hh)
                     }
-                }
-                for (i in 0 until w * hh) {
-                    val n = max(1, cnt[i].toInt())
-                    row[i] = (255 shl 24) or ((sr[i] / n) shl 16) or ((sg[i] / n) shl 8) or (sb[i] / n)
-                }
-                out.setPixels(row, 0, w, 0, y0, w, hh)
-                y0 = y1
-            }
-        } finally { decoders.forEach { it.recycle() } }
+                } catch (t: Throwable) { err.set(t) } finally { decoders.forEach { it.recycle() } }
+            }.also { it.start() }
+        }
+        workers.forEach { it.join() }
+        err.get()?.let { out.recycle(); throw it }
         return try { render(out, exifDegrees(frames[ref]), userCm) } finally { out.recycle() }
     }
 }

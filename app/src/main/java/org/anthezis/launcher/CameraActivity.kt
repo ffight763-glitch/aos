@@ -1205,10 +1205,7 @@ class CameraActivity : Activity() {
                 cleanFrames = null
                 val all = ArrayList(cf); val prot = cleanProtect
                 toast("Clean: merging…")
-                Thread {
-                    val out = try { CameraFx.cleanMedian(all, prot, CameraFx.filterMatrix(effectIdx)) } catch (_: Throwable) { null }
-                    if (out != null) store(out, true) else { toast("Clean failed, saved a normal photo"); save(all[all.size / 2]) }
-                }.start()
+                mergeAsync(all, "Clean") { CameraFx.cleanMedian(all, prot, CameraFx.filterMatrix(effectIdx)) }
             }
             return
         }
@@ -1218,10 +1215,7 @@ class CameraActivity : Activity() {
             if (sf.size >= stackN) {
                 stackFrames = null
                 val all = ArrayList(sf)
-                Thread {
-                    val out = try { CameraFx.stackMean(all, CameraFx.filterMatrix(effectIdx)) } catch (_: Throwable) { null }
-                    if (out != null) store(out, true) else { toast("Night merge failed, saved a normal photo"); save(all[all.size / 2]) }
-                }.start()
+                mergeAsync(all, "Night") { CameraFx.stackMean(all, CameraFx.filterMatrix(effectIdx)) }
             }
             return
         }
@@ -1231,10 +1225,26 @@ class CameraActivity : Activity() {
         if (frames.size < 3) return
         hdrFrames = null
         val all = ArrayList(frames)
-        toast("HDR: merging…")
+        mergeAsync(all, "HDR") { CameraFx.fuseHdr(all, CameraFx.filterMatrix(effectIdx)) }
+    }
+
+    /**
+     * The middle shot is saved at once (so the photo is never lost and you can keep shooting); the merged version is made in the
+     * background and then replaces it in the same file.
+     */
+    private fun mergeAsync(frames: List<ByteArray>, label: String, merge: () -> ByteArray?) {
         Thread {
-            val out = try { CameraFx.fuseHdr(all, CameraFx.filterMatrix(effectIdx)) } catch (_: Throwable) { null }
-            if (out != null) store(out, true) else { toast("HDR failed, saved a normal photo"); save(all[1]) }
+            val quick = store(frames[frames.size / 2], false)
+            toast("$label: saved, improving it in the background…")
+            val out = try { merge() } catch (_: Throwable) { null }
+            if (out == null) { toast("$label merge failed, kept the single shot"); return@Thread }
+            if (quick != null) {
+                try {
+                    contentResolver.openOutputStream(quick, "wt")?.use { it.write(out) }
+                    runOnUiThread { Toast.makeText(this, "$label: improved photo ready", Toast.LENGTH_SHORT).show() }
+                    showThumb(quick, out, true)
+                } catch (_: Exception) { store(out, true) }
+            } else store(out, true)
         }.start()
     }
 
@@ -1251,18 +1261,19 @@ class CameraActivity : Activity() {
     }
 
     /** Writes a JPEG to DCIM/Camera; [upright] is true when its pixels are already turned the right way up (no EXIF rotation). */
-    private fun store(bytes: ByteArray, upright: Boolean) {
+    private fun store(bytes: ByteArray, upright: Boolean): android.net.Uri? {
         val name = "AOS_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date()) + ".jpg"
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, name); put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/Camera"); put(MediaStore.Images.Media.DATE_TAKEN, System.currentTimeMillis())
         }
         val uri = try { contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) } catch (_: Exception) { null }
-        if (uri == null) { toast("Could not save the photo"); return }
-        try { contentResolver.openOutputStream(uri)?.use { it.write(bytes) } } catch (_: Exception) { toast("Could not save the photo"); return }
+        if (uri == null) { toast("Could not save the photo"); return null }
+        try { contentResolver.openOutputStream(uri)?.use { it.write(bytes) } } catch (_: Exception) { toast("Could not save the photo"); return null }
         lastUri = uri
         runOnUiThread { Toast.makeText(this, "Saved to DCIM/Camera", Toast.LENGTH_SHORT).show() }
         showThumb(uri, bytes, upright)
+        return uri
     }
 
     /** The gallery thumbnail, upright: the system thumbnail honours the photo's rotation, which a plain decode of the JPEG does not. */

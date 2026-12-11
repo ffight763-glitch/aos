@@ -108,6 +108,9 @@ class CameraActivity : Activity() {
     private lateinit var toolPortrait: TextView
     private lateinit var toolDoc: TextView
     private lateinit var toolRes: TextView
+    private lateinit var toolVid: TextView
+    private var vidSel: String? = null
+    @Volatile private var recFps = 30
     private var hiRes = false
     @Volatile private var hdrFrames: MutableList<ByteArray>? = null
     private lateinit var levelView: LevelView
@@ -244,10 +247,18 @@ class CameraActivity : Activity() {
             Toast.makeText(this, if (hiRes) "Max resolution: more detail for zoom and crops, but more noise and slower" else "About 12 MP: cleaner photos", Toast.LENGTH_SHORT).show()
             zoom = 1f; paintZoom(); closeCamera(); tv.postDelayed({ openCamera() }, 150)
         }
+        toolVid = tool("1080p30") {
+            if (recording) return@tool
+            val o = videoOptions()
+            if (o.isEmpty()) { Toast.makeText(this, "No other video formats on this camera", Toast.LENGTH_SHORT).show(); return@tool }
+            val i = o.indexOfFirst { it.third == currentVid()?.third }
+            vidSel = o[(i + 1) % o.size].third; paintTools()
+            if (o.size == 1) Toast.makeText(this, "This camera records only ${o[0].third}", Toast.LENGTH_SHORT).show()
+        }
         wbChip = tool("WB Auto") { wbIdx = (wbIdx + 1) % wbModes().size; paintWb(); updatePreview() }
         val tools = LinearLayout(this).apply {
             gravity = Gravity.CENTER
-            for (v in listOf(toolGrid, toolHdr, toolFilter, toolLevel, toolClean, toolLook, toolPortrait, toolDoc, toolRes, toolStab)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(3); marginEnd = dp(3) })
+            for (v in listOf(toolGrid, toolHdr, toolFilter, toolLevel, toolClean, toolLook, toolPortrait, toolDoc, toolRes, toolVid, toolStab)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(3); marginEnd = dp(3) })
         }.let { row -> android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(row, FrameLayout.LayoutParams(-2, -1)) } }
         // Pro mode: manual ISO, shutter speed and focus. It floats over the bottom of the viewfinder, so the controls below keep their place.
         proIsoText = label("ISO", 12f, 0xFFFFFFFF.toInt(), true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
@@ -725,6 +736,7 @@ class CameraActivity : Activity() {
         val vid = mode == 1
         for (v in listOf(toolHdr, toolFilter, toolClean, toolLook, toolPortrait, toolDoc, toolRes)) v.visibility = if (vid) View.GONE else View.VISIBLE
         toolStab.visibility = if (vid) View.VISIBLE else View.GONE
+        toolVid.visibility = if (vid) View.VISIBLE else View.GONE; toolVid.text = currentVid()?.third ?: "1080p30"
         toolFilter.text = CameraFx.filterNames[effectIdx]
         gridView.visibility = if (gridOn) View.VISIBLE else View.GONE
     }
@@ -916,15 +928,42 @@ class CameraActivity : Activity() {
         } catch (_: Exception) { }
     }
 
+    /** The video formats this camera really offers: every 16:9 size from 720p up, at 30 fps and, where the camera can do it, 60 fps. */
+    private fun videoOptions(): List<Triple<Size, Int, String>> {
+        val c = chars ?: return emptyList()
+        val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return emptyList()
+        val maxAe = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.maxOfOrNull { it.upper } ?: 30
+        val out = ArrayList<Triple<Size, Int, String>>()
+        val sizes = map.getOutputSizes(android.media.MediaRecorder::class.java)?.filter { it.width * 9 == it.height * 16 && it.width in 1280..3840 }?.sortedByDescending { it.width } ?: emptyList()
+        for (sz in sizes) {
+            val dur = try { map.getOutputMinFrameDuration(android.media.MediaRecorder::class.java, sz) } catch (_: Exception) { 0L }
+            val maxFps = if (dur > 0) (1_000_000_000L / dur).toInt() else 30
+            val label = when { sz.width >= 3840 -> "4K"; sz.width >= 2560 -> "2K"; sz.width >= 1920 -> "1080p"; else -> "720p" }
+            if (maxFps >= 58 && maxAe >= 60) out.add(Triple(sz, 60, label + "60"))
+            out.add(Triple(sz, 30, label + "30"))
+        }
+        return out.distinctBy { it.third }
+    }
+
+    private fun currentVid(): Triple<Size, Int, String>? {
+        val o = videoOptions()
+        return o.firstOrNull { it.third == vidSel } ?: o.firstOrNull { it.third == "1080p30" } ?: o.firstOrNull()
+    }
+
     private fun startVideo() {
         val cam = camera ?: return
         if (recorder != null) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) { requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2); return }
         val sensors = getSystemService(android.hardware.SensorManager::class.java)
-        val useStab = stabOn && sensors.getDefaultSensor(android.hardware.Sensor.TYPE_GYROSCOPE) != null && tv.surfaceTexture != null && tv.width > 0 && previewSurface != null
+        val opt = currentVid()
+        val fps = opt?.second ?: 30
+        val heavy = fps > 30 || (opt?.first?.width ?: 0) > 1920   // the gyro pipeline is only used up to 1080p30
+        if (stabOn && heavy) toast("Stabilization works up to 1080p30")
+        val useStab = !heavy && stabOn && sensors.getDefaultSensor(android.hardware.Sensor.TYPE_GYROSCOPE) != null && tv.surfaceTexture != null && tv.width > 0 && previewSurface != null
         try {
             val map = chars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
-            val vs = map.getOutputSizes(android.media.MediaRecorder::class.java).filter { it.width * 9 == it.height * 16 && it.width <= 1920 }.maxByOrNull { it.width } ?: Size(1280, 720)
+            val vs = opt?.first ?: map.getOutputSizes(android.media.MediaRecorder::class.java).filter { it.width * 9 == it.height * 16 && it.width <= 1920 }.maxByOrNull { it.width } ?: Size(1280, 720)
+            recFps = fps
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, "AOS_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".mp4")
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4"); put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/Camera")
@@ -940,7 +979,7 @@ class CameraActivity : Activity() {
                 setVideoSource(android.media.MediaRecorder.VideoSource.SURFACE)
                 setOutputFormat(android.media.MediaRecorder.OutputFormat.MPEG_4)
                 setOutputFile(fd.fileDescriptor)
-                setVideoEncodingBitRate(14_000_000); setVideoFrameRate(30)
+                setVideoEncodingBitRate(when { vs.width >= 3840 -> 45_000_000; vs.width >= 2560 -> 25_000_000; vs.width >= 1920 -> if (fps > 30) 22_000_000 else 14_000_000; else -> 8_000_000 }); setVideoFrameRate(fps)
                 if (useStab) setVideoSize(vs.height, vs.width) else { setVideoSize(vs.width, vs.height); setOrientationHint(chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90) }
                 setVideoEncoder(android.media.MediaRecorder.VideoEncoder.H264)
                 setAudioEncoder(android.media.MediaRecorder.AudioEncoder.AAC); setAudioEncodingBitRate(128_000); setAudioSamplingRate(44100)
@@ -969,6 +1008,7 @@ class CameraActivity : Activity() {
                         addTarget(ps); addTarget(rec.surface)
                         set(CaptureRequest.CONTROL_AF_MODE, afMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)); set(CaptureRequest.CONTROL_AWB_MODE, awbMode())
                         cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
+                        if (recFps > 30) set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, android.util.Range(recFps, recFps))
                         stabilize(this, true, video = true)
                     }
                     s.setRepeatingRequest(b.build(), null, handler)

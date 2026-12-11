@@ -1338,6 +1338,7 @@ class CameraActivity : Activity() {
 
     private fun shoot() {
         CameraFx.sharp = if (zoom >= 1.8f && mode == 0) 0.8f else 0.3f
+        CameraFx.noise = if (measuredIso >= 800) 1f else if (measuredIso >= 400) 0.75f else if (measuredIso >= 200) 0.5f else 0.3f
         if (cleanOn && mode == 0 && cleanFrames == null) { shootClean(); return }
         // Auto HDR: a scene with deep shadows and bright areas at once (sunny street, window) is shot as three exposures.
         val autoHdr = !hdrOn && mode == 0 && hdrFrames == null && stackFrames == null && highContrast()
@@ -1407,7 +1408,7 @@ class CameraActivity : Activity() {
     private fun nightShots(): Int {
         if (mode != 0 || hdrOn || flashMode == 2) return 0
         val iso = measuredIso
-        val byIso = if (iso >= 1200) 7 else if (iso >= 400) 5 else 0
+        val byIso = if (iso >= 1200) 7 else if (iso >= 400) 5 else if (iso >= 220) 3 else 0
         // Zoom+: a zoomed photo is a stretched crop, so merging several shots of it gives a cleaner, slightly sharper picture.
         return if (zoom >= 1.8f) maxOf(byIso, 5) else byIso
     }

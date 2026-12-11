@@ -132,6 +132,51 @@ object CameraFx {
 
     // ---- Sharpening, Portrait (background blur), Document ---------------------------------------------------------------------------
 
+    /** How much brightness noise to remove before Look lifts the shadows (0 none .. 1 strong); the camera sets it from the ISO it measured. */
+    @Volatile var noise = 0.35f
+
+    /** Edge-aware smoothing of brightness in dark areas: neighbours that look alike are averaged, edges and texture above the noise level are kept. */
+    fun denoise(src: Bitmap, amount: Float): Bitmap {
+        val w = src.width; val h = src.height
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val thr = 14f + 26f * amount   // how different (0..255) a neighbour may be and still count as the same surface
+        parRows(h) { ys, ye ->
+            var prev = IntArray(w); var cur = IntArray(w); var next = IntArray(w)
+            val res = IntArray(w)
+            src.getPixels(cur, 0, w, 0, ys, w, 1); src.getPixels(prev, 0, w, 0, max(0, ys - 1), w, 1)
+            for (y in ys until ye) {
+                if (y + 1 < h) src.getPixels(next, 0, w, 0, y + 1, w, 1) else System.arraycopy(cur, 0, next, 0, w)
+                for (x in 0 until w) {
+                    val c = cur[x]
+                    val cl = 0.299f * ((c shr 16) and 255) + 0.587f * ((c shr 8) and 255) + 0.114f * (c and 255)
+                    val dark = 1f - smooth(40f, 150f, cl)
+                    val k = amount * (0.35f + 0.65f * dark)
+                    if (k < 0.05f) { res[x] = c; continue }
+                    var sr = 0f; var sg = 0f; var sb = 0f; var sw2 = 0f
+                    for (dy in -1..1) {
+                        val row = if (dy < 0) prev else if (dy == 0) cur else next
+                        for (dx in -1..1) {
+                            val xx = (x + dx).coerceIn(0, w - 1); val q = row[xx]
+                            val r = (q shr 16) and 255; val g = (q shr 8) and 255; val b = q and 255
+                            val d = Math.abs(0.299f * r + 0.587f * g + 0.114f * b - cl)
+                            val wt = if (d >= thr) 0f else 1f - d / thr
+                            sr += r * wt; sg += g * wt; sb += b * wt; sw2 += wt
+                        }
+                    }
+                    if (sw2 <= 0f) { res[x] = c; continue }
+                    val r0 = (c shr 16) and 255; val g0 = (c shr 8) and 255; val b0 = c and 255
+                    val ro = (r0 + (sr / sw2 - r0) * k).toInt().coerceIn(0, 255)
+                    val go = (g0 + (sg / sw2 - g0) * k).toInt().coerceIn(0, 255)
+                    val bo = (b0 + (sb / sw2 - b0) * k).toInt().coerceIn(0, 255)
+                    res[x] = (255 shl 24) or (ro shl 16) or (go shl 8) or bo
+                }
+                out.setPixels(res, 0, w, 0, y, w, 1)
+                val t = prev; prev = cur; cur = next; next = t
+            }
+        }
+        return out
+    }
+
     /** Sharpening strength for the next photo: gentle normally, stronger for zoomed shots (set by the camera before shooting). */
     @Volatile var sharp = 0.3f
     @Volatile var portraitOn = false
@@ -342,7 +387,9 @@ object CameraFx {
     fun render(src: Bitmap, deg: Int, cm: ColorMatrix?): ByteArray {
         var lit: Bitmap? = null
         if (lookOn) {
-            lit = try { look(src) } catch (_: Throwable) { null }
+            val clean = if (noise > 0.08f) (try { denoise(src, noise) } catch (_: Throwable) { null }) else null
+            lit = try { look(clean ?: src) } catch (_: Throwable) { null }
+            clean?.recycle()
             if (lit != null && sharp > 0.02f) {
                 val sh = try { sharpen(lit, sharp) } catch (_: Throwable) { null }
                 if (sh != null) { lit.recycle(); lit = sh }
@@ -623,9 +670,8 @@ object CameraFx {
     fun stackMean(frames: List<ByteArray>, userCm: ColorMatrix?): ByteArray? {
         val k = frames.size
         if (k < 2) return null
-        val ref = k / 2
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(frames[ref], 0, frames[ref].size, bounds)
+        BitmapFactory.decodeByteArray(frames[k / 2], 0, frames[k / 2].size, bounds)
         val w = bounds.outWidth; val h = bounds.outHeight
         if (w <= 0 || h <= 0) return null
         var sample = 1
@@ -638,6 +684,13 @@ object CameraFx {
             if (bmp.width != sw || bmp.height != sh) { bmp.recycle(); return null }
             val a = IntArray(sw * sh); bmp.getPixels(a, 0, sw, 0, 0, sw, sh); bmp.recycle(); lum.add(lumaOf(a))
         }
+        // The sharpest shot becomes the reference: in dim light the hand shakes, and the others are lined up to it.
+        val ref = (0 until k).maxByOrNull { i ->
+            val l = lum[i]; var acc = 0L
+            var y = 1
+            while (y < sh - 1) { var x = 1; while (x < sw - 1) { val o = y * sw + x; val c = l[o].toInt() and 255; acc += Math.abs(c - (l[o + 1].toInt() and 255)) + Math.abs(c - (l[o + sw].toInt() and 255)); x += 2 }; y += 2 }
+            acc
+        } ?: (k / 2)
         val scale = w.toFloat() / sw
         val shifts = Array(k) {
             if (it == ref) intArrayOf(0, 0) else shiftTo(lum[it], lum[ref], sw, sh).let { s -> intArrayOf((s[0] * scale).roundToInt(), (s[1] * scale).roundToInt()) }

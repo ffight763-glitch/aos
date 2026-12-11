@@ -594,11 +594,25 @@ object CameraFx {
                     decoders = frames.map { BitmapRegionDecoder.newInstance(it, 0, it.size) }
                     val sr = IntArray(w * strip); val sg = IntArray(w * strip); val sb = IntArray(w * strip); val cnt = ByteArray(w * strip)
                     val row = IntArray(w * strip)
+                    val rr = IntArray(w * strip); val rg = IntArray(w * strip); val rb2 = IntArray(w * strip)
                     while (true) {
                         val si = nextStrip.getAndIncrement(); if (si >= strips) break
                         val y0 = si * strip; val y1 = minOf(h, y0 + strip); val hh = y1 - y0
                         java.util.Arrays.fill(sr, 0); java.util.Arrays.fill(sg, 0); java.util.Arrays.fill(sb, 0); java.util.Arrays.fill(cnt, 0)
+                        // The reference shot goes in first and decides what is real: another shot only counts at a pixel where it
+                        // agrees with the reference (so moved, blurred or misaligned parts never smear into the picture).
+                        run {
+                            val rbm = decoders[ref].decodeRegion(Rect(0, y0, w, y1), null) ?: throw IllegalStateException("decode")
+                            val rw = rbm.width; val rh = minOf(rbm.height, hh)
+                            val px = IntArray(rbm.width * rbm.height); rbm.getPixels(px, 0, rbm.width, 0, 0, rbm.width, rbm.height); rbm.recycle()
+                            for (yy in 0 until rh) for (xx in 0 until minOf(rw, w)) {
+                                val c = px[yy * rbm.width + xx]; val i = yy * w + xx
+                                rr[i] = (c shr 16) and 255; rg[i] = (c shr 8) and 255; rb2[i] = c and 255
+                                sr[i] = rr[i]; sg[i] = rg[i]; sb[i] = rb2[i]; cnt[i] = 1
+                            }
+                        }
                         for (j in 0 until k) {
+                            if (j == ref) continue
                             val dx = shifts[j][0]; val dy = shifts[j][1]
                             val l = max(0, dx); val r = minOf(w, w + dx); val t = max(0, y0 + dy); val bt = minOf(h, y1 + dy)
                             if (r <= l || bt <= t) continue
@@ -612,7 +626,9 @@ object CameraFx {
                                     val ox = l + xx - dx
                                     if (ox < 0 || ox >= w) continue
                                     val c = px[yy * rw + xx]; val i = oy * w + ox
-                                    sr[i] += (c shr 16) and 255; sg[i] += (c shr 8) and 255; sb[i] += c and 255; cnt[i]++
+                                    val cr = (c shr 16) and 255; val cg = (c shr 8) and 255; val cb = c and 255
+                                    if (abs(cr - rr[i]) + abs(cg - rg[i]) + abs(cb - rb2[i]) > 70) continue
+                                    sr[i] += cr; sg[i] += cg; sb[i] += cb; cnt[i]++
                                 }
                             }
                         }

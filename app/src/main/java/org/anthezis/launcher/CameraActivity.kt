@@ -109,6 +109,13 @@ class CameraActivity : Activity() {
     private lateinit var toolDoc: TextView
     private lateinit var toolRes: TextView
     private lateinit var toolVid: TextView
+    private lateinit var toolLapse: TextView
+    private var lapseSec = 0
+    private var lapse: TimeLapse? = null
+    private var lapseFd: android.os.ParcelFileDescriptor? = null
+    private var lapseUri: android.net.Uri? = null
+    private var lapseThread: android.os.HandlerThread? = null
+    private var lapseHandler: android.os.Handler? = null
     private var vidSel: String? = null
     @Volatile private var recFps = 30
     private var hiRes = false
@@ -255,10 +262,15 @@ class CameraActivity : Activity() {
             vidSel = o[(i + 1) % o.size].third; paintTools()
             if (o.size == 1) Toast.makeText(this, "This camera records only ${o[0].third}", Toast.LENGTH_SHORT).show()
         }
+        toolLapse = tool("Lapse off") {
+            if (lapse != null) return@tool
+            lapseSec = when (lapseSec) { 0 -> 1; 1 -> 2; 2 -> 5; else -> 0 }; paintTools()
+            if (lapseSec > 0) Toast.makeText(this, "Time-lapse: one frame every $lapseSec s, plays about ${30 * lapseSec}x faster. Tap the red button to stop", Toast.LENGTH_LONG).show()
+        }
         wbChip = tool("WB Auto") { wbIdx = (wbIdx + 1) % wbModes().size; paintWb(); updatePreview() }
         val tools = LinearLayout(this).apply {
             gravity = Gravity.CENTER
-            for (v in listOf(toolGrid, toolHdr, toolFilter, toolLevel, toolClean, toolLook, toolPortrait, toolDoc, toolRes, toolVid, toolStab)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(3); marginEnd = dp(3) })
+            for (v in listOf(toolGrid, toolHdr, toolFilter, toolLevel, toolClean, toolLook, toolPortrait, toolDoc, toolRes, toolVid, toolLapse, toolStab)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(3); marginEnd = dp(3) })
         }.let { row -> android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(row, FrameLayout.LayoutParams(-2, -1)) } }
         // Pro mode: manual ISO, shutter speed and focus. It floats over the bottom of the viewfinder, so the controls below keep their place.
         proIsoText = label("ISO", 12f, 0xFFFFFFFF.toInt(), true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
@@ -419,6 +431,7 @@ class CameraActivity : Activity() {
     override fun onPause() {
         active = false; tv.removeCallbacks(softFaceTick); faceOverlay.set(emptyList()); faceFocus = false
         if (recorder != null) finishRecording(false)
+        if (lapse != null) stopLapse()
         getSystemService(android.hardware.SensorManager::class.java).let { it.unregisterListener(gyro); it.unregisterListener(levelListener) }
         closeCamera()
         thread?.quitSafely(); thread = null; handler = null
@@ -736,7 +749,7 @@ class CameraActivity : Activity() {
         val vid = mode == 1
         for (v in listOf(toolHdr, toolFilter, toolClean, toolLook, toolPortrait, toolDoc, toolRes)) v.visibility = if (vid) View.GONE else View.VISIBLE
         toolStab.visibility = if (vid) View.VISIBLE else View.GONE
-        toolVid.visibility = if (vid) View.VISIBLE else View.GONE; toolVid.text = currentVid()?.third ?: "1080p30"
+        toolVid.visibility = if (vid) View.VISIBLE else View.GONE; toolLapse.visibility = if (vid) View.VISIBLE else View.GONE; toolLapse.text = if (lapseSec == 0) "Lapse off" else "Lapse ${lapseSec}s"; on(toolLapse, lapseSec > 0); toolVid.text = currentVid()?.third ?: "1080p30"
         toolFilter.text = CameraFx.filterNames[effectIdx]
         gridView.visibility = if (gridOn) View.VISIBLE else View.GONE
     }
@@ -841,7 +854,7 @@ class CameraActivity : Activity() {
     }
 
     private fun setMode(m: Int) {
-        if (recording || m == mode) return
+        if (recording || lapse != null || m == mode) return
         mode = m
         photoLabel.setTextColor(if (m == 0) p.accent else 0xFFFFFFFF.toInt())
         videoLabel.setTextColor(if (m == 1) p.accent else 0xFFFFFFFF.toInt())
@@ -856,7 +869,11 @@ class CameraActivity : Activity() {
     }
 
     private fun onShutter() {
-        if (mode == 1) { if (recording) stopVideo() else startWithTimer { startVideo() }; return }
+        if (mode == 1) {
+            if (lapse != null) { stopLapse(); return }
+            if (lapseSec > 0 && !recording) { startWithTimer { startLapse() }; return }
+            if (recording) stopVideo() else startWithTimer { startVideo() }; return
+        }
         startWithTimer { takePhoto() }
     }
 
@@ -1080,6 +1097,51 @@ class CameraActivity : Activity() {
     }
 
     private fun stopVideo() = finishRecording(true)
+
+    /** Time-lapse: grabs a frame of the viewfinder every [lapseSec] seconds and builds the film while shooting. */
+    private fun startLapse() {
+        if (lapse != null || recording) return
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, "AOS_LAPSE_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".mp4")
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4"); put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/Camera")
+        }
+        val uri = try { contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) } catch (_: Exception) { null } ?: run { toast("Could not save the video"); return }
+        val fd = try { contentResolver.openFileDescriptor(uri, "w") } catch (_: Exception) { null }
+        if (fd == null) { try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}; toast("Could not save the video"); return }
+        val t = try { TimeLapse(fd.fileDescriptor, 720, 960) } catch (e: Exception) {
+            try { fd.close() } catch (_: Exception) {}; try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+            toast("Time-lapse failed: ${e.message}"); return
+        }
+        val ht = android.os.HandlerThread("lapse").also { it.start() }
+        lapse = t; lapseFd = fd; lapseUri = uri; lapseThread = ht; lapseHandler = android.os.Handler(ht.looper)
+        shutterDisc.background = shape(0xFFE5484D.toInt(), 8); shutterDisc.scaleX = 0.6f; shutterDisc.scaleY = 0.6f
+        val tick = object : Runnable {
+            override fun run() {
+                val l = lapse ?: return
+                val bmp = try { tv.getBitmap(720, 960) } catch (_: Exception) { null }
+                if (bmp != null) lapseHandler?.post { try { l.add(bmp) } catch (_: Exception) { } finally { bmp.recycle() } }
+                tv.postDelayed(this, lapseSec * 1000L)
+            }
+        }
+        tick.run()
+    }
+
+    private fun stopLapse() {
+        val l = lapse ?: return
+        val fd = lapseFd; val uri = lapseUri; val ht = lapseThread; val lh = lapseHandler
+        lapse = null; lapseFd = null; lapseUri = null; lapseThread = null; lapseHandler = null
+        shutterDisc.background = circle(0xFFE5484D.toInt()); shutterDisc.scaleX = 1f; shutterDisc.scaleY = 1f
+        lh?.post {
+            val n = l.frames
+            try { l.finish() } catch (_: Exception) { }
+            try { fd?.close() } catch (_: Exception) { }
+            ht?.quitSafely()
+            if (uri != null) {
+                if (n < 2) { try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}; toast("Time-lapse too short, nothing saved") }
+                else { toast("Time-lapse saved ($n frames)"); showThumb(uri) }
+            }
+        }
+    }
 
     /** Stops and saves the video (or drops a broken one). Also used when the screen is left mid-recording, so the viewfinder never stays frozen. */
     private fun finishRecording(restartPreview: Boolean) {

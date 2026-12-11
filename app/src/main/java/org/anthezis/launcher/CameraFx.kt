@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -203,6 +204,76 @@ object CameraFx {
         } catch (_: Throwable) { }
     }
 
+
+    /**
+     * Finds the sheet of paper (the biggest bright area) and straightens it into a flat rectangle. Returns null when no clear
+     * sheet is found, so the photo is then left as it is.
+     */
+    private fun docWarp(img: Bitmap): Bitmap? {
+        val w = img.width; val h = img.height
+        val k = 480f / max(w, h)
+        val sw = max(8, (w * k).roundToInt()); val sh = max(8, (h * k).roundToInt())
+        val sm = Bitmap.createScaledBitmap(img, sw, sh, true)
+        val sp = IntArray(sw * sh); sm.getPixels(sp, 0, sw, 0, 0, sw, sh); sm.recycle()
+        val lum = FloatArray(sw * sh) { (0.299f * ((sp[it] shr 16) and 255) + 0.587f * ((sp[it] shr 8) and 255) + 0.114f * (sp[it] and 255)) / 255f }
+        val tmp = FloatArray(sw * sh); blur(lum, sw, sh, 3, tmp)
+        // Otsu threshold: separates the light page from the darker table.
+        val hist = IntArray(256); for (v in lum) hist[(v * 255f).toInt().coerceIn(0, 255)]++
+        val total = lum.size; var sumAll = 0L; for (i in 0 until 256) sumAll += i.toLong() * hist[i]
+        var wB = 0; var sumB = 0L; var best = 0.0; var thr = 128
+        for (t in 0 until 256) {
+            wB += hist[t]; if (wB == 0) continue
+            val wF = total - wB; if (wF == 0) break
+            sumB += t.toLong() * hist[t]
+            val mB = sumB.toDouble() / wB; val mF = (sumAll - sumB).toDouble() / wF
+            val between = wB.toDouble() * wF * (mB - mF) * (mB - mF)
+            if (between > best) { best = between; thr = t }
+        }
+        val mask = BooleanArray(sw * sh) { lum[it] * 255f > thr }
+        // Biggest connected bright area (flood fill).
+        val seen = BooleanArray(sw * sh); val stack = IntArray(sw * sh)
+        var bestSize = 0; var bestMinSum = 0; var bestMaxSum = 0; var bestMinDiff = 0; var bestMaxDiff = 0
+        var bx = intArrayOf(0, 0, 0, 0); var by = intArrayOf(0, 0, 0, 0)   // TL, TR, BR, BL
+        for (start in 0 until sw * sh) {
+            if (!mask[start] || seen[start]) continue
+            var sp2 = 0; stack[sp2++] = start; seen[start] = true
+            var size = 0
+            var minS = Int.MAX_VALUE; var maxS = Int.MIN_VALUE; var minD = Int.MAX_VALUE; var maxD = Int.MIN_VALUE
+            val cx = IntArray(4); val cy = IntArray(4)
+            while (sp2 > 0) {
+                val i = stack[--sp2]; val x = i % sw; val y = i / sw; size++
+                val sum = x + y; val diff = x - y
+                if (sum < minS) { minS = sum; cx[0] = x; cy[0] = y }
+                if (sum > maxS) { maxS = sum; cx[2] = x; cy[2] = y }
+                if (diff > maxD) { maxD = diff; cx[1] = x; cy[1] = y }
+                if (diff < minD) { minD = diff; cx[3] = x; cy[3] = y }
+                if (x > 0 && mask[i - 1] && !seen[i - 1]) { seen[i - 1] = true; stack[sp2++] = i - 1 }
+                if (x < sw - 1 && mask[i + 1] && !seen[i + 1]) { seen[i + 1] = true; stack[sp2++] = i + 1 }
+                if (y > 0 && mask[i - sw] && !seen[i - sw]) { seen[i - sw] = true; stack[sp2++] = i - sw }
+                if (y < sh - 1 && mask[i + sw] && !seen[i + sw]) { seen[i + sw] = true; stack[sp2++] = i + sw }
+            }
+            if (size > bestSize) { bestSize = size; bx = cx; by = cy }
+        }
+        if (bestSize < sw * sh * 0.15f || bestSize > sw * sh * 0.97f) return null
+        fun dist(a: Int, b: Int) = Math.hypot((bx[a] - bx[b]).toDouble(), (by[a] - by[b]).toDouble()).toFloat()
+        val top = dist(0, 1); val bottom = dist(3, 2); val left = dist(0, 3); val right = dist(1, 2)
+        if (minOf(top, bottom, left, right) < 0.15f * min(sw, sh)) return null
+        // A real page is close to its quadrilateral; a blob (e.g. a bright wall) is not.
+        val quadArea = 0.5f * abs((bx[0] * by[1] - bx[1] * by[0]) + (bx[1] * by[2] - bx[2] * by[1]) + (bx[2] * by[3] - bx[3] * by[2]) + (bx[3] * by[0] - bx[0] * by[3]))
+        if (bestSize < quadArea * 0.8f) return null
+        val inv = 1f / k
+        val src = floatArrayOf(bx[0] * inv, by[0] * inv, bx[1] * inv, by[1] * inv, bx[2] * inv, by[2] * inv, bx[3] * inv, by[3] * inv)
+        var ow = (max(top, bottom) * inv).roundToInt(); var oh = (max(left, right) * inv).roundToInt()
+        val longSide = max(ow, oh); if (longSide > 4000) { val f = 4000f / longSide; ow = (ow * f).roundToInt(); oh = (oh * f).roundToInt() }
+        if (ow < 200 || oh < 200) return null
+        val dst = floatArrayOf(0f, 0f, ow.toFloat(), 0f, ow.toFloat(), oh.toFloat(), 0f, oh.toFloat())
+        val m = Matrix()
+        if (!m.setPolyToPoly(src, 0, dst, 0, 4)) return null
+        val out = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888)
+        Canvas(out).drawBitmap(img, m, Paint(Paint.FILTER_BITMAP_FLAG))
+        return out
+    }
+
     /** Document: evens out the lighting (paper becomes white) and turns the page into clean grey text. */
     private fun docFlatten(img: Bitmap) {
         try {
@@ -254,10 +325,15 @@ object CameraFx {
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
         if (cm != null) paint.colorFilter = ColorMatrixColorFilter(cm)
         Canvas(out).drawBitmap(src, mat, paint)
-        if (docOn) docFlatten(out) else if (portraitOn) portraitBlur(out)
+        var fin = out
+        if (docOn) {
+            val flat = try { docWarp(out) } catch (_: Throwable) { null }
+            if (flat != null) { out.recycle(); fin = flat }
+            docFlatten(fin)
+        } else if (portraitOn) portraitBlur(out)
         val bos = ByteArrayOutputStream()
-        out.compress(Bitmap.CompressFormat.JPEG, 95, bos)
-        out.recycle()
+        fin.compress(Bitmap.CompressFormat.JPEG, 95, bos)
+        fin.recycle()
         return bos.toByteArray()
     }
 

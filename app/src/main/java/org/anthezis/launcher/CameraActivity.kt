@@ -428,21 +428,32 @@ class CameraActivity : Activity() {
         var nearest = 0
         for (i in zoomSteps.indices) if (Math.abs(zoomSteps[i] - zoom) < Math.abs(zoomSteps[nearest] - zoom)) nearest = i
         for ((i, b) in zoomBtns.withIndex()) {
-            b.visibility = if (i == 0 || zoomSteps[i] <= mz + 0.01f) View.VISIBLE else View.GONE
+            b.visibility = if (zoomSteps[i] == 1f || (zoomSteps[i] >= minZoom() - 0.01f && zoomSteps[i] <= mz + 0.01f)) View.VISIBLE else View.GONE
             b.setTextColor(if (i == nearest) p.accent else 0xFFFFFFFF.toInt())
             b.text = if (i == nearest) zoomText(zoom) + "×" else zoomText(zoomSteps[i])
         }
     }
 
+    /** Lowest zoom the camera allows. Phones with a wide-angle lens report below 1; a single-lens phone such as the C71 reports 1. */
+    private fun minZoom(): Float = if (android.os.Build.VERSION.SDK_INT >= 30)
+        (chars?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.lower ?: 1f).coerceIn(0.5f, 1f) else 1f
+
+    /** Below 1x the lens itself widens (zoom ratio); from 1x up it stays the crop used so far. */
+    private fun CaptureRequest.Builder.applyZoom() {
+        if (zoom < 0.999f && android.os.Build.VERSION.SDK_INT >= 30) set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
+        else cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
+    }
+
     private fun maxZoom() = (chars?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).coerceAtMost(8f)
 
     private fun setZoom(z: Float) {
-        zoom = z.coerceIn(1f, maxZoom()); paintZoom(); updatePreview()
+        zoom = z.coerceIn(minZoom(), maxZoom()); paintZoom(); updatePreview()
     }
 
     private fun cropFor(z: Float): Rect? {
         val a = chars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return null
-        val w = (a.width() / z).toInt(); val h = (a.height() / z).toInt()
+        val zz = z.coerceAtLeast(1f)
+        val w = (a.width() / zz).toInt(); val h = (a.height() / zz).toInt()
         val x = a.left + (a.width() - w) / 2; val y = a.top + (a.height() - h) / 2
         return Rect(x, y, x + w, y + h)
     }
@@ -629,7 +640,7 @@ class CameraActivity : Activity() {
                 set(CaptureRequest.CONTROL_AF_MODE, afMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE))
                 set(CaptureRequest.CONTROL_AE_MODE, previewAeMode())
                 faceMode()?.let { set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, it) }
-                cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
+                applyZoom()
                 stabilize(this, true)
                 applyCommon(this, false)
             }
@@ -767,14 +778,14 @@ class CameraActivity : Activity() {
         }
     }
 
-    private val zoomSteps = listOf(1f, 2f, 3f, 5f)
+    private val zoomSteps = listOf(0.6f, 1f, 2f, 3f, 5f)
     private var zoomAnim: android.animation.ValueAnimator? = null
 
     private fun zoomText(z: Float) = "%.1f".format(Locale.US, z).removeSuffix(".0")
 
     private fun animateZoom(to: Float) {
         zoomAnim?.cancel()
-        zoomAnim = android.animation.ValueAnimator.ofFloat(zoom, to.coerceIn(1f, maxZoom())).apply {
+        zoomAnim = android.animation.ValueAnimator.ofFloat(zoom, to.coerceIn(minZoom(), maxZoom())).apply {
             duration = 220; addUpdateListener { setZoom(it.animatedValue as Float) }; start()
         }
     }
@@ -888,7 +899,7 @@ class CameraActivity : Activity() {
             val cam = camera ?: return; val ps = previewSurface ?: return
             val b = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(ps); set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
-                cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
+                applyZoom()
                 set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(focusRect)); set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(focusRect))
                 set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
             }
@@ -1015,7 +1026,7 @@ class CameraActivity : Activity() {
                 addTarget(ps)
                 set(CaptureRequest.CONTROL_AF_MODE, afMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE))
                 set(CaptureRequest.CONTROL_AE_MODE, stillAeMode())
-                cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
+                applyZoom()
                 set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
             }
             s.capture(b.build(), previewCb, handler)
@@ -1101,7 +1112,7 @@ class CameraActivity : Activity() {
                     val b = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                         addTarget(ps); addTarget(rec.surface)
                         set(CaptureRequest.CONTROL_AF_MODE, afMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)); set(CaptureRequest.CONTROL_AWB_MODE, awbMode())
-                        cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
+                        applyZoom()
                         if (recFps > 30) set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, android.util.Range(recFps, recFps))
                         stabilize(this, true, video = true)
                     }
@@ -1141,7 +1152,7 @@ class CameraActivity : Activity() {
                                 val b = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                                     addTarget(camSurface)
                                     set(CaptureRequest.CONTROL_AF_MODE, afMode(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)); set(CaptureRequest.CONTROL_AWB_MODE, awbMode())
-                                    cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
+                                    applyZoom()
                                     stabilize(this, false)   // optical stabilisation only; the gyro does the rest
                                 }
                                 s.setRepeatingRequest(b.build(), null, handler)
@@ -1261,7 +1272,7 @@ class CameraActivity : Activity() {
             set(CaptureRequest.CONTROL_AE_MODE, stillAeMode())
             if (flashMode == 0 && hasFlash()) set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
             set(CaptureRequest.JPEG_ORIENTATION, c?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90)
-            cropFor(zoom)?.let { set(CaptureRequest.SCALER_CROP_REGION, it) }
+            applyZoom()
             stabilize(this, false)
             applyCommon(this, true)
         }

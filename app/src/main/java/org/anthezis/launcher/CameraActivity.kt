@@ -108,6 +108,7 @@ class CameraActivity : Activity() {
     private lateinit var toolPortrait: TextView
     private lateinit var toolDoc: TextView
     private lateinit var toolRtx: TextView
+    private lateinit var toolFix: TextView
     private lateinit var toolRes: TextView
     private lateinit var toolVid: TextView
     private lateinit var toolPeople: TextView
@@ -268,6 +269,10 @@ class CameraActivity : Activity() {
             CameraFx.docOn = !CameraFx.docOn; if (CameraFx.docOn) CameraFx.portraitOn = false; paintTools()
             if (CameraFx.docOn) Toast.makeText(this, "Doc: white page, clean text. Hold the phone parallel to the page", Toast.LENGTH_LONG).show()
         }
+        toolFix = tool("Fix photo") {
+            try { startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE), 7) }
+            catch (_: Exception) { Toast.makeText(this, "No gallery app found to pick a photo", Toast.LENGTH_SHORT).show() }
+        }
         toolRtx = tool("RTX") {
             CameraFx.rtxOn = !CameraFx.rtxOn; paintTools()
             if (CameraFx.rtxOn) Toast.makeText(this, "RTX: soft glow around bright lights and windows, a bit more contrast", Toast.LENGTH_LONG).show()
@@ -318,7 +323,7 @@ class CameraActivity : Activity() {
             addView(label(title, 11f, 0xFF9A9A9A.toInt(), true).apply { gravity = Gravity.START; setPadding(dp(6), dp(4), 0, dp(2)) })
             addView(chipRows(items))
         }
-        secPhoto = section("PHOTO", listOf(toolFilter, toolClean, toolPeople, toolPortrait, toolDoc, toolRtx, toolRes))
+        secPhoto = section("PHOTO", listOf(toolFilter, toolClean, toolPeople, toolPortrait, toolDoc, toolRtx, toolFix, toolRes))
         secVideo = section("VIDEO", listOf(toolLapse))
         val morePanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; background = shape(0xEE141414.toInt(), 18); setPadding(dp(10), dp(8), dp(10), dp(8)); isClickable = true
@@ -898,7 +903,7 @@ class CameraActivity : Activity() {
         fun on(v: TextView, active: Boolean) { v.background = shape(if (active) p.accent else 0x33FFFFFF, 16); v.setTextColor(if (active) p.onAccent else 0xFFFFFFFF.toInt()) }
         on(toolGrid, gridOn); on(toolHdr, hdrOn); on(toolFilter, effectIdx > 0); on(toolLevel, levelOn); on(toolClean, cleanOn); on(toolLook, CameraFx.lookOn); toolLook.text = if (CameraFx.lookOn && CameraFx.preset == 1) "Pro" else "Look"; on(toolPeople, peopleOn); on(toolPortrait, CameraFx.portraitOn); on(toolDoc, CameraFx.docOn); on(toolRtx, CameraFx.rtxOn); on(toolRes, hiRes); toolRes.text = if (hiRes) "Max" else "12MP"; on(toolStab, stabOn)
         val vid = mode == 1
-        for (v in listOf(toolHdr, toolFilter, toolClean, toolLook, toolPeople, toolPortrait, toolDoc, toolRtx, toolRes)) v.visibility = if (vid) View.GONE else View.VISIBLE
+        for (v in listOf(toolHdr, toolFilter, toolClean, toolLook, toolPeople, toolPortrait, toolDoc, toolRtx, toolFix, toolRes)) v.visibility = if (vid) View.GONE else View.VISIBLE
         toolStab.visibility = if (vid) View.VISIBLE else View.GONE
         secPhoto.visibility = if (vid) View.GONE else View.VISIBLE; secVideo.visibility = if (vid) View.VISIBLE else View.GONE; toolVid.visibility = if (vid) View.VISIBLE else View.GONE; toolLapse.visibility = if (vid) View.VISIBLE else View.GONE; toolLapse.text = if (lapseSec == 0) "Lapse off" else "Lapse ${lapseSec}s"; on(toolLapse, lapseSec > 0); toolVid.text = currentVid()?.third ?: "1080p30"
         toolFilter.text = CameraFx.filterNames[effectIdx]
@@ -1540,6 +1545,42 @@ class CameraActivity : Activity() {
     }
 
     /** Writes a JPEG to DCIM/Camera; [upright] is true when its pixels are already turned the right way up (no EXIF rotation). */
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val uri = data?.data
+        if (requestCode == 7 && resultCode == RESULT_OK && uri != null) {
+            Toast.makeText(this, "Fixing the photo, a few seconds…", Toast.LENGTH_SHORT).show()
+            Thread { enhancePicked(uri) }.start()
+        }
+    }
+
+    /** Opens a photo picked from the gallery, repairs it with the camera's own algorithms and saves the result as a new photo (the original stays). */
+    private fun enhancePicked(uri: android.net.Uri) {
+        try {
+            val deg = try {
+                contentResolver.openInputStream(uri)?.use { ins ->
+                    when (android.media.ExifInterface(ins).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)) {
+                        android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                        android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                        android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                        else -> 0
+                    }
+                } ?: 0
+            } catch (_: Exception) { 0 }
+            val b = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, b) }
+            if (b.outWidth <= 0) { toast("Could not open that photo"); return }
+            var sample = 1
+            while ((b.outWidth / sample).toLong() * (b.outHeight / sample) > 10_000_000L) sample *= 2
+            val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888 }) }
+            if (bmp == null) { toast("Could not open that photo"); return }
+            val out = try { CameraFx.enhance(bmp, deg) } finally { bmp.recycle() }
+            store(out, true)
+            runOnUiThread { Toast.makeText(this, "Fixed copy saved to DCIM/Camera", Toast.LENGTH_SHORT).show() }
+        } catch (_: OutOfMemoryError) { toast("Photo is too big to fix on this phone")
+        } catch (_: Throwable) { toast("Could not fix that photo") }
+    }
+
     private fun store(bytes: ByteArray, upright: Boolean): android.net.Uri? {
         val name = "AOS_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date()) + ".jpg"
         val values = ContentValues().apply {

@@ -387,6 +387,49 @@ object CameraFx {
         } catch (_: Throwable) { }
     }
 
+    /**
+     * Repairs an existing photo (from the gallery): levels and brightness evened out, brightness noise removed, shadows lifted (Look),
+     * gentle sharpening. Uses the chosen Look preset but never Doc, Portrait or RTX. Returns an upright JPEG.
+     */
+    fun enhance(src: Bitmap, deg: Int): ByteArray {
+        var cur: Bitmap = src; var own = false
+        fun next(b: Bitmap?) { if (b != null) { if (own) cur.recycle(); cur = b; own = true } }
+        try { next(autoLevels(cur)) } catch (_: Throwable) { }
+        try { next(denoise(cur, 0.7f)) } catch (_: Throwable) { }
+        try { next(look(cur)) } catch (_: Throwable) { }
+        try { next(sharpen(cur, 0.5f)) } catch (_: Throwable) { }
+        try { return renderRaw(cur, deg, null, pro = preset == 1, rtx = false, extras = false) } finally { if (own) cur.recycle() }
+    }
+
+    /** Stretches the tones of a flat or dark photo: black and white points from the histogram, and a gamma that brings the average to a pleasant level. */
+    private fun autoLevels(src: Bitmap): Bitmap? {
+        val w = src.width; val h = src.height
+        val sm = Bitmap.createScaledBitmap(src, max(2, w / max(1, w / 160)), max(2, h / max(1, w / 160)), true)
+        val sp = IntArray(sm.width * sm.height); sm.getPixels(sp, 0, sm.width, 0, 0, sm.width, sm.height); if (sm !== src) sm.recycle()
+        val hist = IntArray(256); var sum = 0L
+        for (c in sp) { val l = (((c shr 16) and 255) * 77 + ((c shr 8) and 255) * 150 + (c and 255) * 29) shr 8; hist[l]++; sum += l }
+        val n = sp.size; val mean = sum.toFloat() / n / 255f
+        var acc = 0; var lo = 0; var hi = 255
+        for (i in 0..255) { acc += hist[i]; if (acc >= n * 0.005f) { lo = i; break } }
+        acc = 0
+        for (i in 255 downTo 0) { acc += hist[i]; if (acc >= n * 0.005f) { hi = i; break } }
+        val lo2 = lo.coerceAtMost(30) / 255f; val hi2 = hi.coerceAtLeast(215) / 255f
+        val stretchedMean = ((mean - lo2) / (hi2 - lo2)).coerceIn(0.02f, 0.98f)
+        val gamma = (Math.log(0.42) / Math.log(stretchedMean.toDouble())).toFloat().coerceIn(0.6f, 1.15f)
+        if (lo2 < 0.015f && hi2 > 0.98f && Math.abs(gamma - 1f) < 0.05f) return null   // already fine
+        val lut = IntArray(256) { v -> (Math.pow(((v / 255f - lo2) / (hi2 - lo2)).coerceIn(0f, 1f).toDouble(), gamma.toDouble()) * 255.0 + 0.5).toInt().coerceIn(0, 255) }
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        parRows(h) { ys, ye ->
+            val row = IntArray(w)
+            for (y in ys until ye) {
+                src.getPixels(row, 0, w, 0, y, w, 1)
+                for (x in 0 until w) { val c = row[x]; row[x] = (255 shl 24) or (lut[(c shr 16) and 255] shl 16) or (lut[(c shr 8) and 255] shl 8) or lut[c and 255] }
+                out.setPixels(row, 0, w, 0, y, w, 1)
+            }
+        }
+        return out
+    }
+
     /** Draws [src] turned upright by [deg] through the colour matrix and returns it as a JPEG (the pixels are rotated, so it carries no EXIF turn). */
     fun render(src: Bitmap, deg: Int, cm: ColorMatrix?): ByteArray {
         var lit: Bitmap? = null
@@ -467,28 +510,28 @@ object CameraFx {
         blur.recycle()
     }
 
-    private fun renderRaw(src: Bitmap, deg: Int, cm: ColorMatrix?): ByteArray {
+    private fun renderRaw(src: Bitmap, deg: Int, cm: ColorMatrix?, pro: Boolean = lookOn && preset == 1, rtx: Boolean = rtxOn, extras: Boolean = true): ByteArray {
         val swap = deg == 90 || deg == 270
         val rw = if (swap) src.height else src.width
         val rh = if (swap) src.width else src.height
         val out = Bitmap.createBitmap(rw, rh, Bitmap.Config.ARGB_8888)
         val mat = Matrix().apply { postTranslate(-src.width / 2f, -src.height / 2f); postRotate(deg.toFloat()); postTranslate(rw / 2f, rh / 2f) }
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-        val use = if (rtxOn) ColorMatrix().apply {
+        val use = if (rtx) ColorMatrix().apply {
             val c = 1.07f; val t = 128f * (1f - c)
             set(floatArrayOf(c, 0f, 0f, 0f, t, 0f, c, 0f, 0f, t, 0f, 0f, c, 0f, t, 0f, 0f, 0f, 1f, 0f))
             cm?.let { postConcat(it) }
         } else cm
         if (use != null) paint.colorFilter = ColorMatrixColorFilter(use)
         Canvas(out).drawBitmap(src, mat, paint)
-        if (lookOn && preset == 1) try { proGrade(out) } catch (_: Throwable) { }
-        if (rtxOn) try { rtxGlow(out) } catch (_: Throwable) { }
+        if (pro) try { proGrade(out) } catch (_: Throwable) { }
+        if (rtx) try { rtxGlow(out) } catch (_: Throwable) { }
         var fin = out
-        if (docOn) {
+        if (extras && docOn) {
             val flat = try { docWarp(out) } catch (_: Throwable) { null }
             if (flat != null) { out.recycle(); fin = flat }
             docFlatten(fin)
-        } else if (portraitOn) portraitBlur(out)
+        } else if (extras && portraitOn) portraitBlur(out)
         val bos = ByteArrayOutputStream()
         fin.compress(Bitmap.CompressFormat.JPEG, 95, bos)
         fin.recycle()

@@ -116,6 +116,10 @@ class CameraActivity : Activity() {
     @Volatile private var lastPeopleAt = 0L
     private val peopleBusy = java.util.concurrent.atomic.AtomicBoolean(false)
     private lateinit var toolLapse: TextView
+    private lateinit var toolMore: TextView
+    private lateinit var moreHost: FrameLayout
+    private lateinit var secPhoto: LinearLayout
+    private lateinit var secVideo: LinearLayout
     private var lapseSec = 0
     private var lapse: TimeLapse? = null
     private var lapseFd: android.os.ParcelFileDescriptor? = null
@@ -279,10 +283,40 @@ class CameraActivity : Activity() {
             else Toast.makeText(this, "People: frames around every person, including from behind", Toast.LENGTH_SHORT).show()
         }
         wbChip = tool("WB Auto") { wbIdx = (wbIdx + 1) % wbModes().size; paintWb(); updatePreview() }
+        // The quick row holds only what is used all the time; everything else lives in the grouped "More" panel.
+        toolMore = tool("More ▾") {
+            val open = moreHost.visibility != View.VISIBLE
+            moreHost.visibility = if (open) View.VISIBLE else View.GONE
+            toolMore.text = if (open) "More ▴" else "More ▾"
+        }
         val tools = LinearLayout(this).apply {
             gravity = Gravity.CENTER
-            for (v in listOf(toolGrid, toolHdr, toolFilter, toolLevel, toolClean, toolLook, toolPeople, toolPortrait, toolDoc, toolRes, toolVid, toolLapse, toolStab)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(3); marginEnd = dp(3) })
-        }.let { row -> android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(row, FrameLayout.LayoutParams(-2, -1)) } }
+            for (v in listOf(toolGrid, toolLevel, toolHdr, toolLook, toolStab, toolVid, toolMore)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(4); marginEnd = dp(4) })
+        }
+        fun chipRows(items: List<TextView>) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            for (chunk in items.chunked(3)) addView(LinearLayout(this@CameraActivity).apply {
+                for (v in chunk) addView(v, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) })
+                for (i in chunk.size until 3) addView(View(this@CameraActivity), LinearLayout.LayoutParams(0, 1, 1f))
+            })
+        }
+        fun section(title: String, items: List<TextView>) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(label(title, 11f, 0xFF9A9A9A.toInt(), true).apply { gravity = Gravity.START; setPadding(dp(6), dp(4), 0, dp(2)) })
+            addView(chipRows(items))
+        }
+        secPhoto = section("PHOTO", listOf(toolFilter, toolClean, toolPeople, toolPortrait, toolDoc, toolRes))
+        secVideo = section("VIDEO", listOf(toolLapse))
+        val morePanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; background = shape(0xEE141414.toInt(), 18); setPadding(dp(10), dp(8), dp(10), dp(8)); isClickable = true
+            addView(secPhoto); addView(secVideo)
+        }
+        moreHost = FrameLayout(this).apply {
+            visibility = View.GONE
+            // A tap outside the panel closes it.
+            addView(View(this@CameraActivity).apply { setOnClickListener { moreHost.visibility = View.GONE; toolMore.text = "More ▾" } }, FrameLayout.LayoutParams(-1, -1))
+            addView(morePanel, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { topMargin = dp(48); marginStart = dp(10); marginEnd = dp(10) })
+        }
         // Pro mode: manual ISO, shutter speed and focus. It floats over the bottom of the viewfinder, so the controls below keep their place.
         proIsoText = label("ISO", 12f, 0xFFFFFFFF.toInt(), true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
         proShutterText = label("Shutter", 12f, 0xFFFFFFFF.toInt(), true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
@@ -360,6 +394,7 @@ class CameraActivity : Activity() {
             addView(levelView, FrameLayout.LayoutParams(-1, -1))
             addView(focusRing, FrameLayout.LayoutParams(dp(64), dp(64)))
             addView(evSlider, FrameLayout.LayoutParams(dp(40), dp(150), Gravity.END or Gravity.CENTER_VERTICAL).apply { marginEnd = dp(10) })
+            addView(moreHost, FrameLayout.LayoutParams(-1, -1))
         }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(0xFF000000.toInt()); setPadding(0, dp(30), 0, dp(22))
@@ -791,7 +826,7 @@ class CameraActivity : Activity() {
         val vid = mode == 1
         for (v in listOf(toolHdr, toolFilter, toolClean, toolLook, toolPeople, toolPortrait, toolDoc, toolRes)) v.visibility = if (vid) View.GONE else View.VISIBLE
         toolStab.visibility = if (vid) View.VISIBLE else View.GONE
-        toolVid.visibility = if (vid) View.VISIBLE else View.GONE; toolLapse.visibility = if (vid) View.VISIBLE else View.GONE; toolLapse.text = if (lapseSec == 0) "Lapse off" else "Lapse ${lapseSec}s"; on(toolLapse, lapseSec > 0); toolVid.text = currentVid()?.third ?: "1080p30"
+        secPhoto.visibility = if (vid) View.GONE else View.VISIBLE; secVideo.visibility = if (vid) View.VISIBLE else View.GONE; toolVid.visibility = if (vid) View.VISIBLE else View.GONE; toolLapse.visibility = if (vid) View.VISIBLE else View.GONE; toolLapse.text = if (lapseSec == 0) "Lapse off" else "Lapse ${lapseSec}s"; on(toolLapse, lapseSec > 0); toolVid.text = currentVid()?.third ?: "1080p30"
         toolFilter.text = CameraFx.filterNames[effectIdx]
         gridView.visibility = if (gridOn) View.VISIBLE else View.GONE
     }

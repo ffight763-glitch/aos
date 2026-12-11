@@ -61,6 +61,8 @@ object CameraFx {
     // ---- "Look": phone-style processing (local tone mapping, S-curve, colour-noise smoothing in the shadows) --------------------
 
     @Volatile var lookOn = true
+    /** RTX: a light cinematic glow around bright lights and windows plus a little more contrast. */
+    @Volatile var rtxOn = false
 
     /** Runs [body] on row ranges split over a few threads (the phone has 8 cores; one thread used only one). */
     private fun parRows(h: Int, body: (Int, Int) -> Unit) {
@@ -349,6 +351,25 @@ object CameraFx {
         try { return renderRaw(lit ?: src, deg, cm) } finally { lit?.recycle() }
     }
 
+    /** Bright spots (lamps, windows, sun on roofs) get a soft halo: bright pass at 1/10 size, blurred by scaling down and up, then screened on. */
+    private fun rtxGlow(img: Bitmap) {
+        val sw = (img.width / 10).coerceAtLeast(8); val sh = (img.height / 10).coerceAtLeast(8)
+        val small = Bitmap.createScaledBitmap(img, sw, sh, true)
+        val px = IntArray(sw * sh); small.getPixels(px, 0, sw, 0, 0, sw, sh)
+        for (i in px.indices) {
+            val c = px[i]; val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255
+            val l = (r * 77 + g * 150 + b * 29) shr 8
+            val k = ((l - 190).coerceAtLeast(0) * 255 / 65)
+            px[i] = (255 shl 24) or ((r * k / 255) shl 16) or ((g * k / 255) shl 8) or (b * k / 255)
+        }
+        small.setPixels(px, 0, sw, 0, 0, sw, sh)
+        val tiny = Bitmap.createScaledBitmap(small, (sw / 4).coerceAtLeast(2), (sh / 4).coerceAtLeast(2), true)
+        val glow = Bitmap.createScaledBitmap(tiny, img.width, img.height, true)
+        val p = Paint(Paint.FILTER_BITMAP_FLAG).apply { xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SCREEN); alpha = 150 }
+        Canvas(img).drawBitmap(glow, 0f, 0f, p)
+        small.recycle(); tiny.recycle(); glow.recycle()
+    }
+
     private fun renderRaw(src: Bitmap, deg: Int, cm: ColorMatrix?): ByteArray {
         val swap = deg == 90 || deg == 270
         val rw = if (swap) src.height else src.width
@@ -356,8 +377,14 @@ object CameraFx {
         val out = Bitmap.createBitmap(rw, rh, Bitmap.Config.ARGB_8888)
         val mat = Matrix().apply { postTranslate(-src.width / 2f, -src.height / 2f); postRotate(deg.toFloat()); postTranslate(rw / 2f, rh / 2f) }
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-        if (cm != null) paint.colorFilter = ColorMatrixColorFilter(cm)
+        val use = if (rtxOn) ColorMatrix().apply {
+            val c = 1.07f; val t = 128f * (1f - c)
+            set(floatArrayOf(c, 0f, 0f, 0f, t, 0f, c, 0f, 0f, t, 0f, 0f, c, 0f, t, 0f, 0f, 0f, 1f, 0f))
+            cm?.let { postConcat(it) }
+        } else cm
+        if (use != null) paint.colorFilter = ColorMatrixColorFilter(use)
         Canvas(out).drawBitmap(src, mat, paint)
+        if (rtxOn) try { rtxGlow(out) } catch (_: Throwable) { }
         var fin = out
         if (docOn) {
             val flat = try { docWarp(out) } catch (_: Throwable) { null }

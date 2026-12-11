@@ -107,6 +107,7 @@ class CameraActivity : Activity() {
     private lateinit var toolLook: TextView
     private lateinit var toolPortrait: TextView
     private lateinit var toolDoc: TextView
+    private lateinit var toolRtx: TextView
     private lateinit var toolRes: TextView
     private lateinit var toolVid: TextView
     private lateinit var toolPeople: TextView
@@ -259,6 +260,10 @@ class CameraActivity : Activity() {
             CameraFx.docOn = !CameraFx.docOn; if (CameraFx.docOn) CameraFx.portraitOn = false; paintTools()
             if (CameraFx.docOn) Toast.makeText(this, "Doc: white page, clean text. Hold the phone parallel to the page", Toast.LENGTH_LONG).show()
         }
+        toolRtx = tool("RTX") {
+            CameraFx.rtxOn = !CameraFx.rtxOn; paintTools()
+            if (CameraFx.rtxOn) Toast.makeText(this, "RTX: soft glow around bright lights and windows, a bit more contrast", Toast.LENGTH_LONG).show()
+        }
         toolRes = tool("12MP") {
             hiRes = !hiRes; paintTools()
             Toast.makeText(this, if (hiRes) "Max resolution: more detail for zoom and crops, but more noise and slower" else "About 12 MP: cleaner photos", Toast.LENGTH_SHORT).show()
@@ -305,7 +310,7 @@ class CameraActivity : Activity() {
             addView(label(title, 11f, 0xFF9A9A9A.toInt(), true).apply { gravity = Gravity.START; setPadding(dp(6), dp(4), 0, dp(2)) })
             addView(chipRows(items))
         }
-        secPhoto = section("PHOTO", listOf(toolFilter, toolClean, toolPeople, toolPortrait, toolDoc, toolRes))
+        secPhoto = section("PHOTO", listOf(toolFilter, toolClean, toolPeople, toolPortrait, toolDoc, toolRtx, toolRes))
         secVideo = section("VIDEO", listOf(toolLapse))
         val morePanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; background = shape(0xEE141414.toInt(), 18); setPadding(dp(10), dp(8), dp(10), dp(8)); isClickable = true
@@ -833,9 +838,9 @@ class CameraActivity : Activity() {
 
     private fun paintTools() {
         fun on(v: TextView, active: Boolean) { v.background = shape(if (active) p.accent else 0x33FFFFFF, 16); v.setTextColor(if (active) p.onAccent else 0xFFFFFFFF.toInt()) }
-        on(toolGrid, gridOn); on(toolHdr, hdrOn); on(toolFilter, effectIdx > 0); on(toolLevel, levelOn); on(toolClean, cleanOn); on(toolLook, CameraFx.lookOn); on(toolPeople, peopleOn); on(toolPortrait, CameraFx.portraitOn); on(toolDoc, CameraFx.docOn); on(toolRes, hiRes); toolRes.text = if (hiRes) "Max" else "12MP"; on(toolStab, stabOn)
+        on(toolGrid, gridOn); on(toolHdr, hdrOn); on(toolFilter, effectIdx > 0); on(toolLevel, levelOn); on(toolClean, cleanOn); on(toolLook, CameraFx.lookOn); on(toolPeople, peopleOn); on(toolPortrait, CameraFx.portraitOn); on(toolDoc, CameraFx.docOn); on(toolRtx, CameraFx.rtxOn); on(toolRes, hiRes); toolRes.text = if (hiRes) "Max" else "12MP"; on(toolStab, stabOn)
         val vid = mode == 1
-        for (v in listOf(toolHdr, toolFilter, toolClean, toolLook, toolPeople, toolPortrait, toolDoc, toolRes)) v.visibility = if (vid) View.GONE else View.VISIBLE
+        for (v in listOf(toolHdr, toolFilter, toolClean, toolLook, toolPeople, toolPortrait, toolDoc, toolRtx, toolRes)) v.visibility = if (vid) View.GONE else View.VISIBLE
         toolStab.visibility = if (vid) View.VISIBLE else View.GONE
         secPhoto.visibility = if (vid) View.GONE else View.VISIBLE; secVideo.visibility = if (vid) View.VISIBLE else View.GONE; toolVid.visibility = if (vid) View.VISIBLE else View.GONE; toolLapse.visibility = if (vid) View.VISIBLE else View.GONE; toolLapse.text = if (lapseSec == 0) "Lapse off" else "Lapse ${lapseSec}s"; on(toolLapse, lapseSec > 0); toolVid.text = currentVid()?.third ?: "1080p30"
         toolFilter.text = CameraFx.filterNames[effectIdx]
@@ -1464,7 +1469,7 @@ class CameraActivity : Activity() {
 
     private fun save(bytes: ByteArray) {
         val m = CameraFx.filterMatrix(effectIdx)
-        if (m != null || CameraFx.lookOn) {
+        if (m != null || CameraFx.lookOn || CameraFx.rtxOn) {
             Thread {
                 val f = try { CameraFx.filterJpeg(bytes, m) } catch (_: Throwable) { null }
                 if (f != null) store(f, true) else store(bytes, false)

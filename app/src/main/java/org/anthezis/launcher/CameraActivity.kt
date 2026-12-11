@@ -487,13 +487,13 @@ class CameraActivity : Activity() {
         thread = HandlerThread("aos-camera").also { it.start(); handler = Handler(it.looper) }
         if (tv.isAvailable) openCamera()
         showLastThumb(); updateLevelSensor()
-        active = true; tv.removeCallbacks(softFaceTick); tv.postDelayed(softFaceTick, 800); tv.removeCallbacks(peopleTick); tv.postDelayed(peopleTick, 1200)
+        active = true; tv.removeCallbacks(softFaceTick); tv.postDelayed(softFaceTick, 800); tv.removeCallbacks(peopleTick); tv.postDelayed(peopleTick, 1200); autoEvStops = 0f; tv.removeCallbacks(lightTick); tv.postDelayed(lightTick, 1500)
         val sm = getSystemService(android.hardware.SensorManager::class.java)
         sm.getDefaultSensor(android.hardware.Sensor.TYPE_GYROSCOPE)?.let { sm.registerListener(gyro, it, android.hardware.SensorManager.SENSOR_DELAY_GAME) }
     }
 
     override fun onPause() {
-        active = false; tv.removeCallbacks(softFaceTick); tv.removeCallbacks(peopleTick); faceOverlay.set(emptyList()); peopleOverlay.set(emptyList()); faceFocus = false
+        active = false; tv.removeCallbacks(softFaceTick); tv.removeCallbacks(peopleTick); tv.removeCallbacks(lightTick); faceOverlay.set(emptyList()); peopleOverlay.set(emptyList()); faceFocus = false
         if (recorder != null) finishRecording(false)
         if (lapse != null) stopLapse()
         getSystemService(android.hardware.SensorManager::class.java).let { it.unregisterListener(gyro); it.unregisterListener(levelListener) }
@@ -757,6 +757,56 @@ class CameraActivity : Activity() {
         }
     }
 
+    /** Light the camera has added on its own (in stops): lifts a dark subject in front of a bright wall, or tames a blown scene. */
+    @Volatile private var autoEvStops = 0f
+
+    private fun autoEvIdx(c: CameraCharacteristics): Int {
+        if (evValue != 0.5f || focusRect != null || autoEvStops == 0f) return 0
+        val step = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: return 0
+        if (step <= 0f) return 0
+        return Math.round(autoEvStops / step)
+    }
+
+    /** Once a second: reads the brightness of the subject (a face, a person, else the middle of the frame) and nudges the exposure toward a pleasant level. */
+    private val lightTick = object : Runnable {
+        override fun run() {
+            if (!active) return
+            try {
+                val c = chars
+                if (c != null && camera != null && tv.isAvailable && !recording && lapse == null && tv.width > 0 && mode != 2 && evValue == 0.5f && focusRect == null) {
+                    val bw = 48; val bh = 64
+                    val bmp = tv.getBitmap(android.graphics.Bitmap.createBitmap(bw, bh, android.graphics.Bitmap.Config.RGB_565))
+                    val px = IntArray(bw * bh); bmp.getPixels(px, 0, bw, 0, 0, bw, bh)
+                    val vw = tv.width.toFloat(); val vh = tv.height.toFloat()
+                    val now = android.os.SystemClock.uptimeMillis()
+                    val box: android.graphics.RectF? =
+                        (if (now - lastFacesAt < 2000) lastFaces.maxByOrNull { it.width() * it.height() } else null)
+                            ?: (if (now - lastPeopleAt < 2500) lastPeople.maxByOrNull { it.width() * it.height() } else null)
+                    val l: Int; val t: Int; val r: Int; val btm: Int
+                    if (box != null) { l = (box.left / vw * bw).toInt().coerceIn(0, bw - 2); t = (box.top / vh * bh).toInt().coerceIn(0, bh - 2); r = (box.right / vw * bw).toInt().coerceIn(l + 1, bw); btm = (box.bottom / vh * bh).toInt().coerceIn(t + 1, bh) }
+                    else { l = bw / 4; r = bw * 3 / 4; t = bh / 4; btm = bh * 3 / 4 }
+                    var sum = 0L; var n = 0
+                    for (y in t until btm) for (x in l until r) {
+                        val q = px[y * bw + x]; sum += (((q shr 16) and 255) * 77 + ((q shr 8) and 255) * 150 + (q and 255) * 29) shr 8; n++
+                    }
+                    if (n > 0) {
+                        val luma = (sum / n).toFloat().coerceAtLeast(6f)
+                        val target = if (box != null) 112f else 100f
+                        // Preview is already gamma-encoded, so one stop is about a 1.36x change in luma.
+                        val errStops = (Math.log((target / luma).toDouble()) / Math.log(2.0) * 0.55).toFloat()
+                        if (Math.abs(errStops) > 0.3f) {
+                            val next = (autoEvStops + errStops * 0.6f).coerceIn(-1f, 2f)
+                            val before = autoEvIdx(c)
+                            autoEvStops = next
+                            if (autoEvIdx(c) != before) updatePreview()
+                        }
+                    }
+                }
+            } catch (_: Exception) { }
+            tv.postDelayed(this, 1000)
+        }
+    }
+
     /** Looks for whole people (not only faces) a bit more than once a second while People or Clean is on. */
     private val peopleTick = object : Runnable {
         override fun run() {
@@ -934,7 +984,8 @@ class CameraActivity : Activity() {
         val ev = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
         if (ev != null) {
             val t = (evValue - 0.5f) * 2f
-            b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, (if (t >= 0) t * ev.upper else t * -ev.lower).toInt().coerceIn(ev.lower, ev.upper))
+            val user = (if (t >= 0) t * ev.upper else t * -ev.lower).toInt()
+            b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, (user + autoEvIdx(c)).coerceIn(ev.lower, ev.upper))
         }
         val scenes = c.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
         if (hdrOn && scenes?.contains(CameraMetadata.CONTROL_SCENE_MODE_HDR) == true) {

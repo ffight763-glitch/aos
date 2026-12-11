@@ -497,7 +497,7 @@ class CameraActivity : Activity() {
             val map = c?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             if (id == null || c == null || map == null) { opening = false; toast("Camera unavailable"); return }
             chars = c
-            preview = map.getOutputSizes(SurfaceTexture::class.java).filter { it.width * 3 == it.height * 4 && it.width <= 1920 }.maxByOrNull { it.width } ?: Size(1280, 960)
+            preview = map.getOutputSizes(SurfaceTexture::class.java).filter { it.width * 3 == it.height * 4 && it.width <= 1280 }.maxByOrNull { it.width } ?: Size(1280, 960)
             // 4:3 stills of about 12 MP: the biggest sizes (30+ MP) are interpolated from the sensor and much noisier per pixel.
             val jpeg = map.getOutputSizes(ImageFormat.JPEG).filter { it.width * 3 == it.height * 4 && it.width <= (if (hiRes) 8300 else 4300) }.maxByOrNull { it.width } ?: Size(1280, 960)
             reader = ImageReader.newInstance(jpeg.width, jpeg.height, ImageFormat.JPEG, 4).apply {
@@ -677,12 +677,13 @@ class CameraActivity : Activity() {
     }
 
     /** Cameras that cannot report faces themselves: look at a small copy of the viewfinder a couple of times a second. */
+    @Volatile private var softMisses = 0
     private val softFaceTick = object : Runnable {
         override fun run() {
             if (!active) return
             if (faceMode() == null && camera != null && tv.isAvailable && !recording && tv.width > 0) {
                 try {
-                    val bmp = tv.getBitmap(android.graphics.Bitmap.createBitmap(240, 320, android.graphics.Bitmap.Config.RGB_565))
+                    val bmp = tv.getBitmap(android.graphics.Bitmap.createBitmap(192, 256, android.graphics.Bitmap.Config.RGB_565))
                     val vw = tv.width.toFloat(); val vh = tv.height.toFloat()
                     faceExec.execute {
                         try {
@@ -694,12 +695,14 @@ class CameraActivity : Activity() {
                                 val m = android.graphics.PointF(); f.getMidPoint(m); val e = f.eyesDistance()
                                 android.graphics.RectF((m.x - 1.4f * e) * kx, (m.y - 1.2f * e) * ky, (m.x + 1.4f * e) * kx, (m.y + 1.7f * e) * ky)
                             }
+                            softMisses = if (rects.isEmpty()) minOf(softMisses + 1, 6) else 0
                             handleFaces(rects)
                         } catch (_: Exception) { }
                     }
                 } catch (_: Exception) { }
             }
-            tv.postDelayed(this, 450)
+            // Looks twice a second while there are faces, and backs off to once every 1.5 s when there are none (saves the weak processor).
+            tv.postDelayed(this, if (softMisses >= 3) 1500L else 600L)
         }
     }
 
@@ -725,7 +728,7 @@ class CameraActivity : Activity() {
                     }
                 } catch (_: Throwable) { peopleBusy.set(false) }
             }
-            tv.postDelayed(this, 700)
+            tv.postDelayed(this, 1000)
         }
     }
 

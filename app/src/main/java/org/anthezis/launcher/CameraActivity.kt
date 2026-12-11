@@ -105,6 +105,10 @@ class CameraActivity : Activity() {
     @Volatile private var lastFacesAt = 0L
     private lateinit var toolClean: TextView
     private lateinit var toolLook: TextView
+    private lateinit var toolPortrait: TextView
+    private lateinit var toolDoc: TextView
+    private lateinit var toolRes: TextView
+    private var hiRes = false
     @Volatile private var hdrFrames: MutableList<ByteArray>? = null
     private lateinit var levelView: LevelView
     private lateinit var toolLevel: TextView
@@ -227,11 +231,24 @@ class CameraActivity : Activity() {
             CameraFx.lookOn = !CameraFx.lookOn; paintTools()
             Toast.makeText(this, if (CameraFx.lookOn) "Look on: phone-style tones, brighter shadows, less colour noise" else "Look off: photo as the camera made it", Toast.LENGTH_SHORT).show()
         }
+        toolPortrait = tool("Portrait") {
+            CameraFx.portraitOn = !CameraFx.portraitOn; if (CameraFx.portraitOn) CameraFx.docOn = false; paintTools()
+            if (CameraFx.portraitOn) Toast.makeText(this, "Portrait: people stay sharp, the background is blurred after the shot", Toast.LENGTH_LONG).show()
+        }
+        toolDoc = tool("Doc") {
+            CameraFx.docOn = !CameraFx.docOn; if (CameraFx.docOn) CameraFx.portraitOn = false; paintTools()
+            if (CameraFx.docOn) Toast.makeText(this, "Doc: white page, clean text. Hold the phone parallel to the page", Toast.LENGTH_LONG).show()
+        }
+        toolRes = tool("12MP") {
+            hiRes = !hiRes; paintTools()
+            Toast.makeText(this, if (hiRes) "Max resolution: more detail for zoom and crops, but more noise and slower" else "About 12 MP: cleaner photos", Toast.LENGTH_SHORT).show()
+            zoom = 1f; paintZoom(); closeCamera(); tv.postDelayed({ openCamera() }, 150)
+        }
         wbChip = tool("WB Auto") { wbIdx = (wbIdx + 1) % wbModes().size; paintWb(); updatePreview() }
         val tools = LinearLayout(this).apply {
             gravity = Gravity.CENTER
-            for (v in listOf(toolGrid, toolHdr, toolFilter, toolLevel, toolClean, toolLook, toolStab)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(3); marginEnd = dp(3) })
-        }
+            for (v in listOf(toolGrid, toolHdr, toolFilter, toolLevel, toolClean, toolLook, toolPortrait, toolDoc, toolRes, toolStab)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(3); marginEnd = dp(3) })
+        }.let { row -> android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(row, FrameLayout.LayoutParams(-2, -1)) } }
         // Pro mode: manual ISO, shutter speed and focus. It floats over the bottom of the viewfinder, so the controls below keep their place.
         proIsoText = label("ISO", 12f, 0xFFFFFFFF.toInt(), true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
         proShutterText = label("Shutter", 12f, 0xFFFFFFFF.toInt(), true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
@@ -370,6 +387,14 @@ class CameraActivity : Activity() {
 
     override fun onDestroy() { faceExec.shutdownNow(); super.onDestroy() }
 
+    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean {
+        if (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP || keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (event?.repeatCount == 0) onShutter()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     override fun onResume() {
         super.onResume()
         thread = HandlerThread("aos-camera").also { it.start(); handler = Handler(it.looper) }
@@ -437,7 +462,7 @@ class CameraActivity : Activity() {
             chars = c
             preview = map.getOutputSizes(SurfaceTexture::class.java).filter { it.width * 3 == it.height * 4 && it.width <= 1920 }.maxByOrNull { it.width } ?: Size(1280, 960)
             // 4:3 stills of about 12 MP: the biggest sizes (30+ MP) are interpolated from the sensor and much noisier per pixel.
-            val jpeg = map.getOutputSizes(ImageFormat.JPEG).filter { it.width * 3 == it.height * 4 && it.width <= 4300 }.maxByOrNull { it.width } ?: Size(1280, 960)
+            val jpeg = map.getOutputSizes(ImageFormat.JPEG).filter { it.width * 3 == it.height * 4 && it.width <= (if (hiRes) 8300 else 4300) }.maxByOrNull { it.width } ?: Size(1280, 960)
             reader = ImageReader.newInstance(jpeg.width, jpeg.height, ImageFormat.JPEG, 4).apply {
                 setOnImageAvailableListener({ r -> r.acquireNextImage()?.use { img ->
                     val buf = img.planes[0].buffer; val bytes = ByteArray(buf.remaining()); buf.get(bytes); onJpeg(bytes)
@@ -696,9 +721,9 @@ class CameraActivity : Activity() {
 
     private fun paintTools() {
         fun on(v: TextView, active: Boolean) { v.background = shape(if (active) p.accent else 0x33FFFFFF, 16); v.setTextColor(if (active) p.onAccent else 0xFFFFFFFF.toInt()) }
-        on(toolGrid, gridOn); on(toolHdr, hdrOn); on(toolFilter, effectIdx > 0); on(toolLevel, levelOn); on(toolClean, cleanOn); on(toolLook, CameraFx.lookOn); on(toolStab, stabOn)
+        on(toolGrid, gridOn); on(toolHdr, hdrOn); on(toolFilter, effectIdx > 0); on(toolLevel, levelOn); on(toolClean, cleanOn); on(toolLook, CameraFx.lookOn); on(toolPortrait, CameraFx.portraitOn); on(toolDoc, CameraFx.docOn); on(toolRes, hiRes); toolRes.text = if (hiRes) "Max" else "12MP"; on(toolStab, stabOn)
         val vid = mode == 1
-        for (v in listOf(toolHdr, toolFilter, toolClean, toolLook)) v.visibility = if (vid) View.GONE else View.VISIBLE
+        for (v in listOf(toolHdr, toolFilter, toolClean, toolLook, toolPortrait, toolDoc, toolRes)) v.visibility = if (vid) View.GONE else View.VISIBLE
         toolStab.visibility = if (vid) View.VISIBLE else View.GONE
         toolFilter.text = CameraFx.filterNames[effectIdx]
         gridView.visibility = if (gridOn) View.VISIBLE else View.GONE
@@ -1066,6 +1091,7 @@ class CameraActivity : Activity() {
     private fun hardwareHdr() = chars?.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)?.contains(CameraMetadata.CONTROL_SCENE_MODE_HDR) == true
 
     private fun shoot() {
+        CameraFx.sharp = if (zoom >= 1.8f && mode == 0) 0.8f else 0.3f
         if (cleanOn && mode == 0 && cleanFrames == null) { shootClean(); return }
         val night = nightShots()
         if (night > 0 && stackFrames == null && hdrFrames == null) { shootStack(night); return }
@@ -1111,7 +1137,9 @@ class CameraActivity : Activity() {
     private fun nightShots(): Int {
         if (mode != 0 || hdrOn || flashMode == 2) return 0
         val iso = measuredIso
-        return if (iso >= 1200) 7 else if (iso >= 400) 5 else 0
+        val byIso = if (iso >= 1200) 7 else if (iso >= 400) 5 else 0
+        // Zoom+: a zoomed photo is a stretched crop, so merging several shots of it gives a cleaner, slightly sharper picture.
+        return if (zoom >= 1.8f) maxOf(byIso, 5) else byIso
     }
 
     /** Several identical shots in a burst; [CameraFx.stackMean] lines them up and averages them, which removes most of the noise. */

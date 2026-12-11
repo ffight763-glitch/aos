@@ -47,6 +47,7 @@ dependencies {
     implementation("com.google.android.gms:play-services-auth:21.2.0")
     // AOS Translate: on-device translation (language packs download once, then it works offline).
     implementation("com.google.mlkit:translate:17.0.3")
+    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")   // Portrait mode: person mask
     // Browser proxy (VPN button of AOS Browser): routes the browser tabs through a proxy server.
     implementation("androidx.webkit:webkit:1.11.0")
     // AOS AI: the official Anthropic SDK (Claude Messages API).

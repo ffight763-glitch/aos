@@ -11,8 +11,13 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.media.ExifInterface
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.segmentation.Segmentation
+import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
@@ -108,9 +113,119 @@ object CameraFx {
         return out
     }
 
+    // ---- Sharpening, Portrait (background blur), Document ---------------------------------------------------------------------------
+
+    /** Sharpening strength for the next photo: gentle normally, stronger for zoomed shots (set by the camera before shooting). */
+    @Volatile var sharp = 0.3f
+    @Volatile var portraitOn = false
+    @Volatile var docOn = false
+
+    /** Unsharp mask on brightness only (so colour speckle is not boosted); returns a new bitmap. */
+    fun sharpen(src: Bitmap, amount: Float): Bitmap {
+        val w = src.width; val h = src.height
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        var prev = IntArray(w); var cur = IntArray(w); var next = IntArray(w)
+        val res = IntArray(w)
+        src.getPixels(cur, 0, w, 0, 0, w, 1); System.arraycopy(cur, 0, prev, 0, w)
+        fun lum(c: Int) = 0.299f * ((c shr 16) and 255) + 0.587f * ((c shr 8) and 255) + 0.114f * (c and 255)
+        for (y in 0 until h) {
+            if (y + 1 < h) src.getPixels(next, 0, w, 0, y + 1, w, 1) else System.arraycopy(cur, 0, next, 0, w)
+            for (x in 0 until w) {
+                val c = cur[x]; val l = lum(c)
+                val bl = (l + lum(cur[max(0, x - 1)]) + lum(cur[minOf(w - 1, x + 1)]) + lum(prev[x]) + lum(next[x])) / 5f
+                val d = ((l - bl) * amount).coerceIn(-30f, 30f)
+                val r = (((c shr 16) and 255) + d).toInt().coerceIn(0, 255)
+                val g = (((c shr 8) and 255) + d).toInt().coerceIn(0, 255)
+                val b = ((c and 255) + d).toInt().coerceIn(0, 255)
+                res[x] = (255 shl 24) or (r shl 16) or (g shl 8) or b
+            }
+            out.setPixels(res, 0, w, 0, y, w, 1)
+            val t = prev; prev = cur; cur = next; next = t
+        }
+        return out
+    }
+
+    /** Portrait: finds the people (ML Kit selfie segmentation, runs on the phone) and blurs everything else. Does nothing if nobody is found. */
+    private fun portraitBlur(img: Bitmap) {
+        try {
+            val w = img.width; val h = img.height
+            val k = 512f / max(w, h)
+            val small = Bitmap.createScaledBitmap(img, max(2, (w * k).roundToInt()), max(2, (h * k).roundToInt()), true)
+            val seg = Segmentation.getClient(SelfieSegmenterOptions.Builder().setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE).build())
+            val mask = try { Tasks.await(seg.process(InputImage.fromBitmap(small, 0)), 25, TimeUnit.SECONDS) } finally { seg.close(); small.recycle() }
+            val mw = mask.width; val mh = mask.height
+            val bb = mask.buffer; bb.rewind()
+            val m = FloatArray(mw * mh); bb.asFloatBuffer().get(m)
+            var cover = 0; for (v in m) if (v > 0.5f) cover++
+            if (cover < m.size * 0.02f) return
+            val tiny = Bitmap.createScaledBitmap(img, max(2, w / 12), max(2, h / 12), true)
+            val bg = Bitmap.createScaledBitmap(tiny, w, h, true); tiny.recycle()
+            val x0 = IntArray(w); val x1 = IntArray(w); val xt = FloatArray(w)
+            for (x in 0 until w) {
+                val f = ((x + 0.5f) * mw / w - 0.5f).coerceIn(0f, mw - 1f)
+                x0[x] = f.toInt(); x1[x] = minOf(mw - 1, x0[x] + 1); xt[x] = f - x0[x]
+            }
+            val fr = IntArray(w); val br = IntArray(w)
+            for (y in 0 until h) {
+                img.getPixels(fr, 0, w, 0, y, w, 1); bg.getPixels(br, 0, w, 0, y, w, 1)
+                val fy = ((y + 0.5f) * mh / h - 0.5f).coerceIn(0f, mh - 1f)
+                val ya = fy.toInt(); val yb = minOf(mh - 1, ya + 1); val yt = fy - ya
+                for (x in 0 until w) {
+                    val top = m[ya * mw + x0[x]] + (m[ya * mw + x1[x]] - m[ya * mw + x0[x]]) * xt[x]
+                    val bot = m[yb * mw + x0[x]] + (m[yb * mw + x1[x]] - m[yb * mw + x0[x]]) * xt[x]
+                    val a = smooth(0.3f, 0.7f, top + (bot - top) * yt)
+                    if (a >= 0.999f) continue
+                    val f = fr[x]; val g = br[x]
+                    val r = (((f shr 16) and 255) * a + ((g shr 16) and 255) * (1f - a)).toInt()
+                    val gg = (((f shr 8) and 255) * a + ((g shr 8) and 255) * (1f - a)).toInt()
+                    val b = ((f and 255) * a + (g and 255) * (1f - a)).toInt()
+                    fr[x] = (255 shl 24) or (r shl 16) or (gg shl 8) or b
+                }
+                img.setPixels(fr, 0, w, 0, y, w, 1)
+            }
+            bg.recycle()
+        } catch (_: Throwable) { }
+    }
+
+    /** Document: evens out the lighting (paper becomes white) and turns the page into clean grey text. */
+    private fun docFlatten(img: Bitmap) {
+        try {
+            val w = img.width; val h = img.height
+            val sw = max(2, w / 16); val sh = max(2, h / 16)
+            val sm = Bitmap.createScaledBitmap(img, sw, sh, true)
+            val sp = IntArray(sw * sh); sm.getPixels(sp, 0, sw, 0, 0, sw, sh); sm.recycle()
+            val bgl = FloatArray(sw * sh) { (0.299f * ((sp[it] shr 16) and 255) + 0.587f * ((sp[it] shr 8) and 255) + 0.114f * (sp[it] and 255)) / 255f }
+            val tmp = FloatArray(sw * sh); blur(bgl, sw, sh, 2, tmp)
+            val row = IntArray(w)
+            for (y in 0 until h) {
+                img.getPixels(row, 0, w, 0, y, w, 1)
+                val fy = ((y + 0.5f) * sh / h - 0.5f).coerceIn(0f, sh - 1f); val ya = fy.toInt(); val yb = minOf(sh - 1, ya + 1); val yt = fy - ya
+                for (x in 0 until w) {
+                    val fx = ((x + 0.5f) * sw / w - 0.5f).coerceIn(0f, sw - 1f); val xa = fx.toInt(); val xb = minOf(sw - 1, xa + 1); val xt = fx - xa
+                    val t = bgl[ya * sw + xa] + (bgl[ya * sw + xb] - bgl[ya * sw + xa]) * xt
+                    val b = bgl[yb * sw + xa] + (bgl[yb * sw + xb] - bgl[yb * sw + xa]) * xt
+                    val bg = max(0.05f, t + (b - t) * yt)
+                    val c = row[x]
+                    val l = (0.299f * ((c shr 16) and 255) + 0.587f * ((c shr 8) and 255) + 0.114f * (c and 255)) / 255f
+                    val v = (((l / bg) - 0.62f) / 0.34f).coerceIn(0f, 1f)
+                    val g = (v * 255f + 0.5f).toInt()
+                    row[x] = (255 shl 24) or (g shl 16) or (g shl 8) or g
+                }
+                img.setPixels(row, 0, w, 0, y, w, 1)
+            }
+        } catch (_: Throwable) { }
+    }
+
     /** Draws [src] turned upright by [deg] through the colour matrix and returns it as a JPEG (the pixels are rotated, so it carries no EXIF turn). */
     fun render(src: Bitmap, deg: Int, cm: ColorMatrix?): ByteArray {
-        val lit = if (lookOn) try { look(src) } catch (_: Throwable) { null } else null
+        var lit: Bitmap? = null
+        if (lookOn) {
+            lit = try { look(src) } catch (_: Throwable) { null }
+            if (lit != null && sharp > 0.02f) {
+                val sh = try { sharpen(lit, sharp) } catch (_: Throwable) { null }
+                if (sh != null) { lit.recycle(); lit = sh }
+            }
+        }
         try { return renderRaw(lit ?: src, deg, cm) } finally { lit?.recycle() }
     }
 
@@ -123,6 +238,7 @@ object CameraFx {
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
         if (cm != null) paint.colorFilter = ColorMatrixColorFilter(cm)
         Canvas(out).drawBitmap(src, mat, paint)
+        if (docOn) docFlatten(out) else if (portraitOn) portraitBlur(out)
         val bos = ByteArrayOutputStream()
         out.compress(Bitmap.CompressFormat.JPEG, 95, bos)
         out.recycle()

@@ -110,7 +110,7 @@ object CameraFx {
                 val px = row[x]
                 val r = ((px shr 16) and 255) / 255f; val g = ((px shr 8) and 255) / 255f; val bl = (px and 255) / 255f
                 val ly = 0.299f * r + 0.587f * g + 0.114f * bl
-                val gl = Math.pow((0.5f / (bs + 0.08f)).toDouble(), 0.25).toFloat().coerceIn(0.82f, 1.5f)
+                val gl = Math.pow((0.5f / (bs + 0.08f)).toDouble(), 0.3).toFloat().coerceIn(0.82f, 1.8f)
                 val y1v = (ly * gl).coerceIn(0f, 1f)
                 val y2 = y1v + 0.25f * (y1v * y1v * (3f - 2f * y1v) - y1v)
                 val gain = (y2 / max(ly, 0.004f)).coerceAtMost(4f)

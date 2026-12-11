@@ -1234,11 +1234,14 @@ class CameraActivity : Activity() {
     private fun shoot() {
         CameraFx.sharp = if (zoom >= 1.8f && mode == 0) 0.8f else 0.3f
         if (cleanOn && mode == 0 && cleanFrames == null) { shootClean(); return }
-        val night = nightShots()
+        // Auto HDR: a scene with deep shadows and bright areas at once (sunny street, window) is shot as three exposures.
+        val autoHdr = !hdrOn && mode == 0 && hdrFrames == null && stackFrames == null && highContrast()
+        if (autoHdr) toast("Auto HDR: high-contrast scene")
+        val night = if (autoHdr) 0 else nightShots()
         if (night > 0 && stackFrames == null && hdrFrames == null) { shootStack(night); return }
         val c = chars
         val range = c?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
-        if (hdrOn && mode == 0 && !hardwareHdr() && range != null && range.upper > 0 && range.lower < 0 && hdrFrames == null) shootHdr() else shootOnce()
+        if ((hdrOn || autoHdr) && mode == 0 && !hardwareHdr() && range != null && range.upper > 0 && range.lower < 0 && hdrFrames == null) shootHdr() else shootOnce()
     }
 
     /** Five shots 0.4 s apart; [CameraFx.cleanMedian] then removes whoever moved. The biggest face is treated as the main person and kept intact. */
@@ -1279,6 +1282,20 @@ class CameraActivity : Activity() {
             }
         }
         step.run()
+    }
+
+    /** True when a good part of the viewfinder is very dark and another good part very bright (the camera cannot hold both). */
+    private fun highContrast(): Boolean {
+        return try {
+            val bmp = tv.getBitmap(android.graphics.Bitmap.createBitmap(64, 86, android.graphics.Bitmap.Config.ARGB_8888))
+            val px = IntArray(64 * 86); bmp.getPixels(px, 0, 64, 0, 0, 64, 86)
+            var dark = 0; var bright = 0
+            for (c in px) {
+                val l = (0.299f * ((c shr 16) and 255) + 0.587f * ((c shr 8) and 255) + 0.114f * (c and 255))
+                if (l < 40f) dark++ else if (l > 200f) bright++
+            }
+            dark > px.size * 0.15f && bright > px.size * 0.08f
+        } catch (_: Throwable) { false }
     }
 
     /** How many shots to average: more when the camera had to push the ISO up (night, indoors); 0 for a normal bright photo. */

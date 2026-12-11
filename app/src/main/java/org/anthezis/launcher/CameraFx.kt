@@ -152,22 +152,24 @@ object CameraFx {
                     val dark = 1f - smooth(40f, 150f, cl)
                     val k = amount * (0.35f + 0.65f * dark)
                     if (k < 0.05f) { res[x] = c; continue }
-                    var sr = 0f; var sg = 0f; var sb = 0f; var sw2 = 0f
+                    var sl = 0f; var sw2 = 0f
                     for (dy in -1..1) {
                         val row = if (dy < 0) prev else if (dy == 0) cur else next
                         for (dx in -1..1) {
                             val xx = (x + dx).coerceIn(0, w - 1); val q = row[xx]
-                            val r = (q shr 16) and 255; val g = (q shr 8) and 255; val b = q and 255
-                            val d = Math.abs(0.299f * r + 0.587f * g + 0.114f * b - cl)
+                            val l = 0.299f * ((q shr 16) and 255) + 0.587f * ((q shr 8) and 255) + 0.114f * (q and 255)
+                            val d = Math.abs(l - cl)
                             val wt = if (d >= thr) 0f else 1f - d / thr
-                            sr += r * wt; sg += g * wt; sb += b * wt; sw2 += wt
+                            sl += l * wt; sw2 += wt
                         }
                     }
                     if (sw2 <= 0f) { res[x] = c; continue }
+                    // Only the brightness moves toward the smoothed value; every pixel keeps its own colour.
+                    val dl = (sl / sw2 - cl) * k
                     val r0 = (c shr 16) and 255; val g0 = (c shr 8) and 255; val b0 = c and 255
-                    val ro = (r0 + (sr / sw2 - r0) * k).toInt().coerceIn(0, 255)
-                    val go = (g0 + (sg / sw2 - g0) * k).toInt().coerceIn(0, 255)
-                    val bo = (b0 + (sb / sw2 - b0) * k).toInt().coerceIn(0, 255)
+                    val ro = (r0 + dl).toInt().coerceIn(0, 255)
+                    val go = (g0 + dl).toInt().coerceIn(0, 255)
+                    val bo = (b0 + dl).toInt().coerceIn(0, 255)
                     res[x] = (255 shl 24) or (ro shl 16) or (go shl 8) or bo
                 }
                 out.setPixels(res, 0, w, 0, y, w, 1)

@@ -29,3 +29,21 @@ class FaceOverlay(ctx: Context, private val accent: Int) : View(ctx) {
         }
     }
 }
+
+/** Thin frames around whole people (also seen from behind), found by the person detector; the face frames are drawn separately. */
+class PeopleOverlay(ctx: Context) : View(ctx) {
+    private val d = resources.displayMetrics.density
+    private var rects: List<RectF> = emptyList()
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 1.5f * d; color = 0xAAFFFFFF.toInt(); setShadowLayer(2f * d, 0f, 0f, 0x88000000.toInt())
+    }
+
+    fun set(list: List<RectF>) {
+        if (list.isEmpty() && rects.isEmpty()) return
+        rects = list; invalidate()
+    }
+
+    override fun onDraw(c: Canvas) {
+        for (r in rects) c.drawRoundRect(r, 8f * d, 8f * d, paint)
+    }
+}

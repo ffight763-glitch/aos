@@ -162,6 +162,39 @@ object CameraFx {
         return out
     }
 
+    private var streamSeg: com.google.mlkit.vision.segmentation.Segmenter? = null
+
+    /**
+     * Finds every person in a small copy of the viewfinder (faces, backs, whole bodies) and returns one frame per person as fractions
+     * of the picture (0..1). Slow-ish: call it from a background thread, a couple of times a second at most.
+     */
+    @Synchronized
+    fun findPeople(bmp: Bitmap): List<RectF> {
+        val seg = streamSeg ?: Segmentation.getClient(SelfieSegmenterOptions.Builder().setDetectorMode(SelfieSegmenterOptions.STREAM_MODE).build()).also { streamSeg = it }
+        val mask = Tasks.await(seg.process(InputImage.fromBitmap(bmp, 0)), 5, TimeUnit.SECONDS)
+        val mw = mask.width; val mh = mask.height
+        val bb = mask.buffer; bb.rewind()
+        val m = FloatArray(mw * mh); bb.asFloatBuffer().get(m)
+        val seen = BooleanArray(mw * mh); val stack = IntArray(mw * mh)
+        val out = ArrayList<RectF>()
+        val minArea = mw * mh * 0.004f
+        for (start in 0 until mw * mh) {
+            if (m[start] < 0.5f || seen[start]) continue
+            var sp = 0; stack[sp++] = start; seen[start] = true
+            var area = 0; var x0 = mw; var y0 = mh; var x1 = 0; var y1 = 0
+            while (sp > 0) {
+                val i = stack[--sp]; val x = i % mw; val y = i / mw; area++
+                if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y
+                if (x > 0 && m[i - 1] >= 0.5f && !seen[i - 1]) { seen[i - 1] = true; stack[sp++] = i - 1 }
+                if (x < mw - 1 && m[i + 1] >= 0.5f && !seen[i + 1]) { seen[i + 1] = true; stack[sp++] = i + 1 }
+                if (y > 0 && m[i - mw] >= 0.5f && !seen[i - mw]) { seen[i - mw] = true; stack[sp++] = i - mw }
+                if (y < mh - 1 && m[i + mw] >= 0.5f && !seen[i + mw]) { seen[i + mw] = true; stack[sp++] = i + mw }
+            }
+            if (area >= minArea) out.add(RectF(x0.toFloat() / mw, y0.toFloat() / mh, (x1 + 1f) / mw, (y1 + 1f) / mh))
+        }
+        return out
+    }
+
     /** Portrait: finds the people (ML Kit selfie segmentation, runs on the phone) and blurs everything else. Does nothing if nobody is found. */
     private fun portraitBlur(img: Bitmap) {
         try {

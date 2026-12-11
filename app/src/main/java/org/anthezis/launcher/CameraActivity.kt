@@ -109,6 +109,12 @@ class CameraActivity : Activity() {
     private lateinit var toolDoc: TextView
     private lateinit var toolRes: TextView
     private lateinit var toolVid: TextView
+    private lateinit var toolPeople: TextView
+    private lateinit var peopleOverlay: PeopleOverlay
+    private var peopleOn = false
+    @Volatile private var lastPeople: List<android.graphics.RectF> = emptyList()
+    @Volatile private var lastPeopleAt = 0L
+    private val peopleBusy = java.util.concurrent.atomic.AtomicBoolean(false)
     private lateinit var toolLapse: TextView
     private var lapseSec = 0
     private var lapse: TimeLapse? = null
@@ -267,10 +273,15 @@ class CameraActivity : Activity() {
             lapseSec = when (lapseSec) { 0 -> 1; 1 -> 2; 2 -> 5; else -> 0 }; paintTools()
             if (lapseSec > 0) Toast.makeText(this, "Time-lapse: one frame every $lapseSec s, plays about ${30 * lapseSec}x faster. Tap the red button to stop", Toast.LENGTH_LONG).show()
         }
+        toolPeople = tool("People") {
+            peopleOn = !peopleOn; paintTools()
+            if (!peopleOn) peopleOverlay.set(emptyList())
+            else Toast.makeText(this, "People: frames around every person, including from behind", Toast.LENGTH_SHORT).show()
+        }
         wbChip = tool("WB Auto") { wbIdx = (wbIdx + 1) % wbModes().size; paintWb(); updatePreview() }
         val tools = LinearLayout(this).apply {
             gravity = Gravity.CENTER
-            for (v in listOf(toolGrid, toolHdr, toolFilter, toolLevel, toolClean, toolLook, toolPortrait, toolDoc, toolRes, toolVid, toolLapse, toolStab)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(3); marginEnd = dp(3) })
+            for (v in listOf(toolGrid, toolHdr, toolFilter, toolLevel, toolClean, toolLook, toolPeople, toolPortrait, toolDoc, toolRes, toolVid, toolLapse, toolStab)) addView(v, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(3); marginEnd = dp(3) })
         }.let { row -> android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(row, FrameLayout.LayoutParams(-2, -1)) } }
         // Pro mode: manual ISO, shutter speed and focus. It floats over the bottom of the viewfinder, so the controls below keep their place.
         proIsoText = label("ISO", 12f, 0xFFFFFFFF.toInt(), true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
@@ -299,6 +310,7 @@ class CameraActivity : Activity() {
         }.apply { visibility = View.GONE }
         levelView = LevelView(this, p.accent).apply { visibility = View.GONE }
         faceOverlay = FaceOverlay(this, p.accent)
+        peopleOverlay = PeopleOverlay(this)
         focusRing = View(this).apply { background = circle(0x00000000, p.accent, 2); visibility = View.GONE }
         evSlider = VerticalSlider(this, p, R.drawable.ic_style) { v -> evValue = v; updatePreview() }.apply { value = 0.5f; visibility = View.GONE }
 
@@ -343,6 +355,7 @@ class CameraActivity : Activity() {
             addView(proBox, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { bottomMargin = dp(64); marginStart = dp(10); marginEnd = dp(10) })
             addView(countdown, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
             addView(gridView, FrameLayout.LayoutParams(-1, -1))
+            addView(peopleOverlay, FrameLayout.LayoutParams(-1, -1))
             addView(faceOverlay, FrameLayout.LayoutParams(-1, -1))
             addView(levelView, FrameLayout.LayoutParams(-1, -1))
             addView(focusRing, FrameLayout.LayoutParams(dp(64), dp(64)))
@@ -423,13 +436,13 @@ class CameraActivity : Activity() {
         thread = HandlerThread("aos-camera").also { it.start(); handler = Handler(it.looper) }
         if (tv.isAvailable) openCamera()
         showLastThumb(); updateLevelSensor()
-        active = true; tv.removeCallbacks(softFaceTick); tv.postDelayed(softFaceTick, 800)
+        active = true; tv.removeCallbacks(softFaceTick); tv.postDelayed(softFaceTick, 800); tv.removeCallbacks(peopleTick); tv.postDelayed(peopleTick, 1200)
         val sm = getSystemService(android.hardware.SensorManager::class.java)
         sm.getDefaultSensor(android.hardware.Sensor.TYPE_GYROSCOPE)?.let { sm.registerListener(gyro, it, android.hardware.SensorManager.SENSOR_DELAY_GAME) }
     }
 
     override fun onPause() {
-        active = false; tv.removeCallbacks(softFaceTick); faceOverlay.set(emptyList()); faceFocus = false
+        active = false; tv.removeCallbacks(softFaceTick); tv.removeCallbacks(peopleTick); faceOverlay.set(emptyList()); peopleOverlay.set(emptyList()); faceFocus = false
         if (recorder != null) finishRecording(false)
         if (lapse != null) stopLapse()
         getSystemService(android.hardware.SensorManager::class.java).let { it.unregisterListener(gyro); it.unregisterListener(levelListener) }
@@ -690,6 +703,32 @@ class CameraActivity : Activity() {
         }
     }
 
+    /** Looks for whole people (not only faces) a bit more than once a second while People or Clean is on. */
+    private val peopleTick = object : Runnable {
+        override fun run() {
+            if (!active) return
+            if ((peopleOn || cleanOn) && mode == 0 && camera != null && tv.isAvailable && !recording && tv.width > 0 && peopleBusy.compareAndSet(false, true)) {
+                try {
+                    val bmp = tv.getBitmap(android.graphics.Bitmap.createBitmap(288, 384, android.graphics.Bitmap.Config.ARGB_8888))
+                    val vw = tv.width.toFloat(); val vh = tv.height.toFloat()
+                    val front = facing == CameraCharacteristics.LENS_FACING_FRONT
+                    faceExec.execute {
+                        try {
+                            val found = CameraFx.findPeople(bmp)
+                            val rects = found.map { android.graphics.RectF(it.left * vw, it.top * vh, it.right * vw, it.bottom * vh) }
+                            lastPeople = rects; lastPeopleAt = android.os.SystemClock.uptimeMillis()
+                            if (peopleOn) {
+                                val shown = rects.map { if (front) android.graphics.RectF(vw - it.right, it.top, vw - it.left, it.bottom) else it }
+                                runOnUiThread { peopleOverlay.set(shown) }
+                            }
+                        } catch (_: Throwable) { } finally { peopleBusy.set(false) }
+                    }
+                } catch (_: Throwable) { peopleBusy.set(false) }
+            }
+            tv.postDelayed(this, 700)
+        }
+    }
+
     private val zoomSteps = listOf(1f, 2f, 3f, 5f)
     private var zoomAnim: android.animation.ValueAnimator? = null
 
@@ -745,9 +784,9 @@ class CameraActivity : Activity() {
 
     private fun paintTools() {
         fun on(v: TextView, active: Boolean) { v.background = shape(if (active) p.accent else 0x33FFFFFF, 16); v.setTextColor(if (active) p.onAccent else 0xFFFFFFFF.toInt()) }
-        on(toolGrid, gridOn); on(toolHdr, hdrOn); on(toolFilter, effectIdx > 0); on(toolLevel, levelOn); on(toolClean, cleanOn); on(toolLook, CameraFx.lookOn); on(toolPortrait, CameraFx.portraitOn); on(toolDoc, CameraFx.docOn); on(toolRes, hiRes); toolRes.text = if (hiRes) "Max" else "12MP"; on(toolStab, stabOn)
+        on(toolGrid, gridOn); on(toolHdr, hdrOn); on(toolFilter, effectIdx > 0); on(toolLevel, levelOn); on(toolClean, cleanOn); on(toolLook, CameraFx.lookOn); on(toolPeople, peopleOn); on(toolPortrait, CameraFx.portraitOn); on(toolDoc, CameraFx.docOn); on(toolRes, hiRes); toolRes.text = if (hiRes) "Max" else "12MP"; on(toolStab, stabOn)
         val vid = mode == 1
-        for (v in listOf(toolHdr, toolFilter, toolClean, toolLook, toolPortrait, toolDoc, toolRes)) v.visibility = if (vid) View.GONE else View.VISIBLE
+        for (v in listOf(toolHdr, toolFilter, toolClean, toolLook, toolPeople, toolPortrait, toolDoc, toolRes)) v.visibility = if (vid) View.GONE else View.VISIBLE
         toolStab.visibility = if (vid) View.VISIBLE else View.GONE
         toolVid.visibility = if (vid) View.VISIBLE else View.GONE; toolLapse.visibility = if (vid) View.VISIBLE else View.GONE; toolLapse.text = if (lapseSec == 0) "Lapse off" else "Lapse ${lapseSec}s"; on(toolLapse, lapseSec > 0); toolVid.text = currentVid()?.third ?: "1080p30"
         toolFilter.text = CameraFx.filterNames[effectIdx]
@@ -1207,13 +1246,20 @@ class CameraActivity : Activity() {
         val cam = camera ?: return; val s = session ?: return; val r = reader ?: return
         val vw = tv.width.toFloat(); val vh = tv.height.toFloat()
         val faces = lastFaces
-        val main = if (android.os.SystemClock.uptimeMillis() - lastFacesAt < 1500 && vw > 0f) faces.maxByOrNull { it.width() * it.height() } else null
-        cleanProtect = main?.let {
-            val half = it.width() * 1.6f
-            android.graphics.RectF(((it.centerX() - half) / vw).coerceIn(0f, 1f), ((it.top - it.height() * 0.4f) / vh).coerceIn(0f, 1f),
-                ((it.centerX() + half) / vw).coerceIn(0f, 1f), 1f)
+        val now = android.os.SystemClock.uptimeMillis()
+        val people = if (now - lastPeopleAt < 2500) lastPeople else emptyList()
+        // The main person: the biggest face if there is one (its person frame grows it to the whole body); else the biggest whole person.
+        val face = if (now - lastFacesAt < 1500 && vw > 0f) faces.maxByOrNull { it.width() * it.height() } else null
+        val body = if (face != null) people.filter { it.contains(face.centerX(), face.centerY()) }.maxByOrNull { it.width() * it.height() } else people.maxByOrNull { it.width() * it.height() }
+        cleanProtect = when {
+            body != null && vw > 0f -> android.graphics.RectF(((body.left - body.width() * 0.05f) / vw).coerceIn(0f, 1f), ((body.top - body.height() * 0.05f) / vh).coerceIn(0f, 1f),
+                ((body.right + body.width() * 0.05f) / vw).coerceIn(0f, 1f), ((body.bottom + body.height() * 0.05f) / vh).coerceIn(0f, 1f))
+            face != null -> { val half = face.width() * 1.6f
+                android.graphics.RectF(((face.centerX() - half) / vw).coerceIn(0f, 1f), ((face.top - face.height() * 0.4f) / vh).coerceIn(0f, 1f), ((face.centerX() + half) / vw).coerceIn(0f, 1f), 1f) }
+            else -> null
         }
-        val others = if (main != null) faces.size - 1 else 0
+        val main = cleanProtect
+        val others = if (body != null) people.size - 1 else if (face != null) faces.size - 1 else 0
         cleanFrames = ArrayList()
         toast(if (others > 0) "Clean: $others other people in the frame, hold still for 2 s" else "Clean: hold still for 2 s")
         runOnUiThread { shutterRing.animate().scaleX(1.12f).scaleY(1.12f).setDuration(90).withEndAction { shutterRing.animate().scaleX(1f).scaleY(1f).setDuration(120).start() }.start() }

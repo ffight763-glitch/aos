@@ -13,6 +13,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import pro.translate.app.AppViewModel
 import pro.translate.app.Languages
+import pro.translate.app.VoiceLog
 
 @Composable
 fun ModelsScreen(vm: AppViewModel, update: UpdateState, onCheckUpdate: () -> Unit) {
@@ -67,6 +68,12 @@ private fun VoiceSettings(vm: AppViewModel) {
                 }
                 Switch(checked = vm.vBoost, onCheckedChange = { vm.toggleBoost() })
             }
+            val clip = androidx.compose.ui.platform.LocalClipboardManager.current
+            val ctxL = androidx.compose.ui.platform.LocalContext.current
+            TextButton(onClick = {
+                clip.setText(androidx.compose.ui.text.AnnotatedString(VoiceLog.dump()))
+                android.widget.Toast.makeText(ctxL, "Лог голоса скопирован", android.widget.Toast.LENGTH_SHORT).show()
+            }) { Text("Скопировать лог голоса") }
         }
     }
 }

@@ -69,6 +69,7 @@ fun DialogueScreen(vm: AppViewModel) {
     LaunchedEffect(vm.dMe, vm.dThem) { vm.warmUp(vm.dMe, vm.dThem); vm.warmUp(vm.dThem, vm.dMe) }
 
     DisposableEffect(Unit) { onDispose { listener.stop(); vm.speaker.stop(); vm.dClearLive() } }
+    StopWhenBackgrounded { listener.stop(); vm.speaker.stop(); listening = null; partial = ""; level = 0f; convo = false; vm.dClearLive() }
     // Auto-rotate button: follow the phone's sensor in Dialogue, even with the system rotation lock on.
     val activity = ctx.findActivity()
     DisposableEffect(vm.dRotate) {

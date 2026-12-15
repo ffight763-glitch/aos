@@ -31,6 +31,21 @@ import kotlin.math.sqrt
  * and hand that audio to the recogniser, so quiet speech is heard too. If the recogniser can't take
  * our audio, it falls back to its own mic automatically.
  */
+/** Small in-memory timing log of the last voice sessions, copied from Settings -> Voice for debugging. */
+object VoiceLog {
+    private val sb = StringBuilder()
+    private var t0 = 0L
+    @Synchronized fun begin(what: String) {
+        t0 = SystemClock.elapsedRealtime()
+        if (sb.length > 12_000) sb.delete(0, sb.length - 6_000)
+        sb.append("\n== ").append(what).append(" ==\n")
+    }
+    @Synchronized fun add(what: String) {
+        sb.append(String.format(java.util.Locale.US, "%6d ms  ", SystemClock.elapsedRealtime() - t0)).append(what).append('\n')
+    }
+    @Synchronized fun dump(): String = sb.toString().ifBlank { "(пусто: ещё не было голосовых сессий)" }
+}
+
 class SpeechListener(private val ctx: Context) {
     private val main = Handler(Looper.getMainLooper())
     private var rec: SpeechRecognizer? = null
@@ -79,10 +94,11 @@ class SpeechListener(private val ctx: Context) {
         cb = Callbacks(onReady, onLevel, onPartial, onFinal, onError)
         heard = ""; current = ""; firstReady = true
         started = SystemClock.elapsedRealtime(); lastVoice = 0L
+        VoiceLog.begin("start lang=$lang wait=${waitMs}ms boost=$boost sdk=${Build.VERSION.SDK_INT}")
         onDevice = !SpeechRecognizer.isRecognitionAvailable(ctx)
         onDeviceTried = false
         boostOn = boost && Build.VERSION.SDK_INT >= 33
-        if (boostOn && !startMic()) boostOn = false // mic starts first, so nothing said while the recogniser connects is lost
+        if (boostOn && !startMic()) { boostOn = false; VoiceLog.add("boost mic unavailable -> own mic") } // mic starts first, so nothing said while the recogniser connects is lost
         active = true
         round()
         main.post(watchdog)
@@ -93,6 +109,7 @@ class SpeechListener(private val ctx: Context) {
         if (!active) return
         val t = text
         val c = cb
+        VoiceLog.add("FINISH len=${t.length} sinceVoice=${if (lastVoice > 0) SystemClock.elapsedRealtime() - lastVoice else -1}ms")
         stop()
         if (t.isNotBlank()) c?.onFinal?.invoke(t) else c?.onError?.invoke("Ничего не расслышал")
     }
@@ -151,14 +168,15 @@ class SpeechListener(private val ctx: Context) {
     private var firstReady = true
 
     private val listener = object : RecognitionListener {
-        override fun onReadyForSpeech(p: Bundle?) { if (firstReady) { firstReady = false; cb?.onReady?.invoke() } }
+        override fun onReadyForSpeech(p: Bundle?) { VoiceLog.add("ready"); if (firstReady) { firstReady = false; cb?.onReady?.invoke() } }
         override fun onRmsChanged(v: Float) { if (!boostOn) cb?.onLevel?.invoke(((v + 2f) / 12f).coerceIn(0f, 1f)) }
         override fun onPartialResults(b: Bundle?) {
             val p = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: return
-            if (p.isNotBlank() && p != current) { current = p; heardSomething(); cb?.onPartial?.invoke(text) }
+            if (p.isNotBlank() && p != current) { if (current.isBlank()) VoiceLog.add("first partial"); current = p; heardSomething(); cb?.onPartial?.invoke(text) }
         }
         override fun onResults(b: Bundle?) {
             if (!active) return
+            VoiceLog.add("result")
             val t = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.takeIf { it.isNotBlank() } ?: current
             if (t.isNotBlank()) { heard = (heard + " " + t).trim(); roundGotWords = true; if (lastVoice == 0L) lastVoice = SystemClock.elapsedRealtime() }
             current = ""
@@ -167,6 +185,7 @@ class SpeechListener(private val ctx: Context) {
         }
         override fun onError(e: Int) {
             if (!active) return
+            VoiceLog.add("error $e")
             if (current.isNotBlank()) { heard = (heard + " " + current).trim(); current = "" }
             when (e) {
                 SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> restartRound()
@@ -185,10 +204,11 @@ class SpeechListener(private val ctx: Context) {
                 else -> restartRound(300)
             }
         }
-        override fun onBeginningOfSpeech() { speechEnded = false; heardSomething() }
+        override fun onBeginningOfSpeech() { VoiceLog.add("speech begin"); speechEnded = false; heardSomething() }
         override fun onBufferReceived(b: ByteArray?) {}
         override fun onEndOfSpeech() {
             // the clock for the closing pause starts here, not when the final text arrives
+            VoiceLog.add("speech end")
             if (text.isNotBlank()) lastVoice = SystemClock.elapsedRealtime()
             speechEnded = true
         }
@@ -201,16 +221,21 @@ class SpeechListener(private val ctx: Context) {
         if (t.isNotBlank()) c?.onFinal?.invoke(t) else c?.onError?.invoke(msg)
     }
 
+    private var roundStartedAt = 0L
+
     private fun restartRound(delay: Long = 0) {
         if (!active) return
         stopAudio()
         rec?.cancel()
-        main.postDelayed({ if (active) round() }, delay)
+        // some devices answer "no match" instantly; without a gap that would spin the recogniser in a hot loop
+        val d = if (delay == 0L && SystemClock.elapsedRealtime() - roundStartedAt < 400) 250L else delay
+        VoiceLog.add("restart round (+${d}ms)")
+        main.postDelayed({ if (active) round() }, d)
     }
 
     private fun round() {
         if (!active) return
-        loudFrames = 0; roundGotWords = false; speechEnded = false
+        loudFrames = 0; roundGotWords = false; speechEnded = false; roundStartedAt = SystemClock.elapsedRealtime()
         val tag = speechTag(lang)
         val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -256,13 +281,27 @@ class SpeechListener(private val ctx: Context) {
             synchronized(pipeLock) { preRoll.clear() }
             micRunning = true
             ar.startRecording()
+            if (ar.recordingState != AudioRecord.RECORDSTATE_RECORDING) { // mic busy (call, another app)
+                micRunning = false
+                runCatching { ar.stop() }; runCatching { agc?.release() }; runCatching { ns?.release() }; ar.release()
+                return false
+            }
             micThread = thread(name = "tp-mic") {
                 val buf = ShortArray(RATE / 20) // 50 ms
                 var gain = 3f
+                var badReads = 0
                 try {
                     while (micRunning) {
                         val n = ar.read(buf, 0, buf.size)
-                        if (n <= 0) continue
+                        if (n <= 0) {
+                            // a dead mic returns errors instantly: don't spin, and give up to the recogniser's own mic
+                            if (n < 0 && ++badReads >= 20) {
+                                micRunning = false
+                                main.post { if (active && boostOn) { VoiceLog.add("boost mic died -> own mic"); disableBoost(); restartRound(100) } }
+                            } else Thread.sleep(20)
+                            continue
+                        }
+                        badReads = 0
                         var peak = 0; var sum = 0.0
                         for (k in 0 until n) { val a = abs(buf[k].toInt()); if (a > peak) peak = a; sum += a.toDouble() * a }
                         // adaptive gain: lift quiet speech up to x6, never clip loud speech

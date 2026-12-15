@@ -52,6 +52,7 @@ fun TranslateScreen(vm: AppViewModel) {
     var level by remember { mutableFloatStateOf(0f) }
     var misses by remember { mutableIntStateOf(0) }
     DisposableEffect(Unit) { onDispose { listener.stop(); vm.speaker.stop() } }
+    StopWhenBackgrounded { listener.stop(); vm.speaker.stop(); session = false; hearing = false; ready = false; level = 0f }
     LaunchedEffect(vm.from, vm.to) { vm.warmUp(vm.voiceLang(), vm.to) }
 
     val voiceDialog = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->

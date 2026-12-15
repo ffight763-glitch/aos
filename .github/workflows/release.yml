@@ -47,9 +47,12 @@ jobs:
           TP_KEYSTORE_PASS: ${{ secrets.TP_KEYSTORE_PASS }}
           TP_KEY_ALIAS: ${{ secrets.TP_KEY_ALIAS }}
         run: |
-          if [ -z "$TP_KEYSTORE_B64" ]; then echo "::error::Secret TP_KEYSTORE_B64 is missing"; exit 1; fi
-          echo "$TP_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/tp.jks"
-          export TP_KEYSTORE="$RUNNER_TEMP/tp.jks"
+          if [ -z "$TP_KEYSTORE_B64" ]; then
+            echo "::warning::Secret TP_KEYSTORE_B64 is missing - building with the debug key (OTA over a differently signed install will not work)"
+          else
+            echo "$TP_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/tp.jks"
+            export TP_KEYSTORE="$RUNNER_TEMP/tp.jks"
+          fi
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
           cp app/build/outputs/apk/release/app-release.apk "translatePro-${{ steps.v.outputs.version }}.apk"

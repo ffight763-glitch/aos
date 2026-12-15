@@ -40,9 +40,6 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - uses: android-actions/setup-android@v3
-        if: steps.v.outputs.exists == 'false'
-
       - name: Build signed APK
         if: steps.v.outputs.exists == 'false'
         env:

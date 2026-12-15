@@ -116,9 +116,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- voice settings ----
     /** Pause (ms) after which a spoken phrase counts as finished. */
-    var vWait by mutableStateOf(prefs.getLong("vwait", 2500L))
+    var vWait by mutableStateOf(prefs.getLong("vwait2", 1200L))
         private set
-    fun setWait(ms: Long) { vWait = ms; prefs.edit().putLong("vwait", ms).apply() }
+    fun setWait(ms: Long) { vWait = ms; prefs.edit().putLong("vwait2", ms).apply() }
     /** Amplify quiet speech. */
     var vBoost by mutableStateOf(prefs.getBoolean("vboost", true))
         private set

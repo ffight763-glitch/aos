@@ -17,7 +17,6 @@ import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import java.io.FileOutputStream
 import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.log10
@@ -40,7 +39,7 @@ class SpeechListener(private val ctx: Context) {
         private set
 
     /** Silence that ends the phrase. */
-    var waitMs = 2500L
+    var waitMs = 1200L
     /** Amplify quiet speech (Android 13+). */
     var boost = true
     /** Give up when nothing at all is said for this long. */
@@ -83,6 +82,7 @@ class SpeechListener(private val ctx: Context) {
         onDevice = !SpeechRecognizer.isRecognitionAvailable(ctx)
         onDeviceTried = false
         boostOn = boost && Build.VERSION.SDK_INT >= 33
+        if (boostOn && !startMic()) boostOn = false // mic starts first, so nothing said while the recogniser connects is lost
         active = true
         round()
         main.post(watchdog)
@@ -108,7 +108,7 @@ class SpeechListener(private val ctx: Context) {
     fun stop() {
         active = false
         main.removeCallbacksAndMessages(null)
-        stopAudio()
+        stopMic()
         rec?.cancel(); rec?.destroy(); rec = null
         cb = null
     }
@@ -120,16 +120,19 @@ class SpeechListener(private val ctx: Context) {
             val now = SystemClock.elapsedRealtime()
             if (text.isNotBlank() && lastVoice > 0 && now - lastVoice >= waitMs) { finishNow(); return }
             if (boostOn && !roundGotWords && loudFrames >= 50) { // ~2.5 s of voice and not a single word
-                boostOn = false; rec?.destroy(); rec = null; restartRound(100)
+                disableBoost(); restartRound(100)
             }
             if (text.isBlank() && now - started >= idleTimeoutMs) {
                 val c = cb; stop(); c?.onError?.invoke("Ничего не расслышал"); return
             }
-            main.postDelayed(this, 150)
+            main.postDelayed(this, 60)
         }
     }
 
-    private fun heardSomething() { lastVoice = SystemClock.elapsedRealtime(); roundGotWords = true }
+    // lastVoice = when the user last actually spoke. Late revisions of the text that the recogniser
+    // sends after speech has ended must not push it forward, or the phrase never closes.
+    private var speechEnded = false
+    private fun heardSomething() { roundGotWords = true; if (!speechEnded) lastVoice = SystemClock.elapsedRealtime() }
 
     // boost safety: if our mic hears a voice but the recogniser gives no words, it ignores our audio
     @Volatile private var loudFrames = 0
@@ -157,7 +160,7 @@ class SpeechListener(private val ctx: Context) {
         override fun onResults(b: Bundle?) {
             if (!active) return
             val t = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.takeIf { it.isNotBlank() } ?: current
-            if (t.isNotBlank()) { heard = (heard + " " + t).trim(); heardSomething() }
+            if (t.isNotBlank()) { heard = (heard + " " + t).trim(); roundGotWords = true; if (lastVoice == 0L) lastVoice = SystemClock.elapsedRealtime() }
             current = ""
             cb?.onPartial?.invoke(text)
             restartRound() // keep listening: the phrase ends only after a real pause
@@ -169,7 +172,7 @@ class SpeechListener(private val ctx: Context) {
                 SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> restartRound()
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> { rec?.destroy(); rec = null; restartRound(300) }
                 SpeechRecognizer.ERROR_CLIENT, SpeechRecognizer.ERROR_AUDIO, 11 /* ERROR_SERVER_DISCONNECTED */ -> {
-                    if (boostOn) { boostOn = false; rec?.destroy(); rec = null; restartRound(150) } // can't take our audio
+                    if (boostOn) { disableBoost(); restartRound(150) } // can't take our audio
                     else fail("Ошибка микрофона ($e)")
                 }
                 SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT, 12, 13 -> {
@@ -182,9 +185,13 @@ class SpeechListener(private val ctx: Context) {
                 else -> restartRound(300)
             }
         }
-        override fun onBeginningOfSpeech() { heardSomething() }
+        override fun onBeginningOfSpeech() { speechEnded = false; heardSomething() }
         override fun onBufferReceived(b: ByteArray?) {}
-        override fun onEndOfSpeech() {}
+        override fun onEndOfSpeech() {
+            // the clock for the closing pause starts here, not when the final text arrives
+            if (text.isNotBlank()) lastVoice = SystemClock.elapsedRealtime()
+            speechEnded = true
+        }
         override fun onEvent(t: Int, b: Bundle?) {}
     }
 
@@ -203,7 +210,7 @@ class SpeechListener(private val ctx: Context) {
 
     private fun round() {
         if (!active) return
-        loudFrames = 0; roundGotWords = false
+        loudFrames = 0; roundGotWords = false; speechEnded = false
         val tag = speechTag(lang)
         val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -213,11 +220,10 @@ class SpeechListener(private val ctx: Context) {
             .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, onDevice)
             .putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, ctx.packageName)
-            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, waitMs + 1500)
-            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, waitMs + 1000)
-            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 10_000L)
+            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, minOf(waitMs, 1000L))
+            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, minOf(waitMs, 800L))
         if (boostOn && Build.VERSION.SDK_INT >= 33) {
-            val pfd = startAudio()
+            val pfd = attachPipe()
             if (pfd != null) {
                 i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pfd)
                     .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
@@ -229,64 +235,111 @@ class SpeechListener(private val ctx: Context) {
     }
 
     // ---- boosted microphone ----
-    @Volatile private var audioRunning = false
-    private var audioThread: Thread? = null
+    // One mic runs for the whole session. While no recogniser round is attached (the recogniser is
+    // still connecting, or restarting between pieces) the audio waits in a short pre-roll buffer and
+    // is handed over first, so the first words of a phrase are never lost and never delayed.
+    @Volatile private var micRunning = false
+    private var micThread: Thread? = null
+    private val pipeLock = Any()
+    private var pipeOut: java.io.OutputStream? = null
     private var readSide: ParcelFileDescriptor? = null
+    private val preRoll = java.util.ArrayDeque<ByteArray>()
 
     @SuppressLint("MissingPermission")
-    private fun startAudio(): ParcelFileDescriptor? = try {
+    private fun startMic(): Boolean = try {
         val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val ar = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE, AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT, maxOf(min, RATE / 5 * 2))
-        if (ar.state != AudioRecord.STATE_INITIALIZED) { ar.release(); null } else {
-            if (AutomaticGainControl.isAvailable()) runCatching { AutomaticGainControl.create(ar.audioSessionId)?.enabled = true }
-            if (NoiseSuppressor.isAvailable()) runCatching { NoiseSuppressor.create(ar.audioSessionId)?.enabled = true }
-            val (r, w) = ParcelFileDescriptor.createPipe()
-            readSide = r
-            audioRunning = true
+        if (ar.state != AudioRecord.STATE_INITIALIZED) { ar.release(); false } else {
+            val agc = if (AutomaticGainControl.isAvailable()) runCatching { AutomaticGainControl.create(ar.audioSessionId)?.also { it.enabled = true } }.getOrNull() else null
+            val ns = if (NoiseSuppressor.isAvailable()) runCatching { NoiseSuppressor.create(ar.audioSessionId)?.also { it.enabled = true } }.getOrNull() else null
+            synchronized(pipeLock) { preRoll.clear() }
+            micRunning = true
             ar.startRecording()
-            audioThread = thread(name = "tp-mic") {
+            micThread = thread(name = "tp-mic") {
                 val buf = ShortArray(RATE / 20) // 50 ms
-                val bytes = ByteArray(buf.size * 2)
                 var gain = 3f
-                FileOutputStream(w.fileDescriptor).use { out ->
-                    try {
-                        while (audioRunning) {
-                            val n = ar.read(buf, 0, buf.size)
-                            if (n <= 0) continue
-                            var peak = 0; var sum = 0.0
-                            for (k in 0 until n) { val a = abs(buf[k].toInt()); if (a > peak) peak = a; sum += a.toDouble() * a }
-                            // adaptive gain: lift quiet speech up to x6, never clip loud speech
-                            val want = if (peak > 0) (22000f / peak).coerceIn(1f, 6f) else 6f
-                            gain += (want - gain) * if (want < gain) 0.5f else 0.05f
-                            for (k in 0 until n) {
-                                val v = (buf[k] * gain).toInt().coerceIn(-32767, 32767)
-                                bytes[2 * k] = (v and 0xff).toByte(); bytes[2 * k + 1] = (v shr 8 and 0xff).toByte()
-                            }
-                            out.write(bytes, 0, n * 2)
-                            val rms = sqrt(sum / n) * gain
-                            val lvl = if (rms > 1) ((20 * log10(rms / 32767.0) + 50) / 40).toFloat().coerceIn(0f, 1f) else 0f
-                            if (lvl > 0.45f) loudFrames++
-                            main.post { cb?.onLevel?.invoke(lvl) }
+                try {
+                    while (micRunning) {
+                        val n = ar.read(buf, 0, buf.size)
+                        if (n <= 0) continue
+                        var peak = 0; var sum = 0.0
+                        for (k in 0 until n) { val a = abs(buf[k].toInt()); if (a > peak) peak = a; sum += a.toDouble() * a }
+                        // adaptive gain: lift quiet speech up to x6, never clip loud speech
+                        val want = if (peak > 0) (22000f / peak).coerceIn(1f, 6f) else 6f
+                        gain += (want - gain) * if (want < gain) 0.5f else 0.05f
+                        val bytes = ByteArray(n * 2)
+                        for (k in 0 until n) {
+                            val v = (buf[k] * gain).toInt().coerceIn(-32767, 32767)
+                            bytes[2 * k] = (v and 0xff).toByte(); bytes[2 * k + 1] = (v shr 8 and 0xff).toByte()
                         }
-                    } catch (_: Exception) { // recogniser closed its end
-                    } finally {
-                        runCatching { ar.stop() }; ar.release(); runCatching { w.close() }
+                        synchronized(pipeLock) {
+                            val o = pipeOut
+                            if (o != null) {
+                                try { o.write(bytes) } catch (_: Exception) { pipeOut = null } // recogniser closed its end
+                            } else {
+                                preRoll.addLast(bytes)
+                                while (preRoll.size > PREROLL_FRAMES) preRoll.removeFirst()
+                            }
+                        }
+                        val rms = sqrt(sum / n) * gain
+                        val lvl = if (rms > 1) ((20 * log10(rms / 32767.0) + 50) / 40).toFloat().coerceIn(0f, 1f) else 0f
+                        if (lvl > 0.45f) loudFrames++
+                        main.post { cb?.onLevel?.invoke(lvl) }
                     }
+                } catch (_: Exception) {
+                } finally {
+                    runCatching { ar.stop() }
+                    runCatching { agc?.release() }; runCatching { ns?.release() }
+                    ar.release()
                 }
             }
-            r
+            true
         }
-    } catch (_: Exception) { null }
+    } catch (_: Exception) { false }
 
+    /** Connects the running mic to a new recogniser round; the buffered pre-roll goes first. */
+    private fun attachPipe(): ParcelFileDescriptor? {
+        if (!micRunning) return null
+        return try {
+            val (r, w) = ParcelFileDescriptor.createPipe()
+            val o = ParcelFileDescriptor.AutoCloseOutputStream(w)
+            synchronized(pipeLock) {
+                try { for (b in preRoll) o.write(b) } catch (_: Exception) {}
+                preRoll.clear()
+                pipeOut = o
+            }
+            readSide = r
+            r
+        } catch (_: Exception) { null }
+    }
+
+    /** Ends the current round's audio; the mic itself keeps running and buffering. */
     private fun stopAudio() {
-        audioRunning = false
-        audioThread = null
+        // close the reading end first: it frees a writer that may be blocked on a full pipe
         readSide?.let { runCatching { it.close() } }; readSide = null
+        synchronized(pipeLock) {
+            runCatching { pipeOut?.close() }; pipeOut = null
+            preRoll.clear()
+        }
+    }
+
+    private fun stopMic() {
+        micRunning = false
+        micThread = null
+        stopAudio()
+    }
+
+    /** The recogniser can't use our audio: go back to its own mic. */
+    private fun disableBoost() {
+        boostOn = false
+        stopMic()
+        rec?.destroy(); rec = null
     }
 
     companion object {
         private const val RATE = 16000
+        private const val PREROLL_FRAMES = 30 // 1.5 s of 50 ms frames
 
         private val regions = mapOf("ru" to "RU", "uk" to "UA", "en" to "US", "de" to "DE", "pl" to "PL", "fr" to "FR",
             "es" to "ES", "it" to "IT", "pt" to "BR", "tr" to "TR", "zh" to "CN", "ja" to "JP", "ko" to "KR", "ar" to "SA",

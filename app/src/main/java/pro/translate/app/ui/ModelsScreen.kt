@@ -55,7 +55,7 @@ private fun VoiceSettings(vm: AppViewModel) {
             Text("Сколько ждать тишины, прежде чем переводить фразу", Modifier.padding(top = 6.dp),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(1500L to "1,5 с", 2500L to "2,5 с", 4000L to "4 с", 6000L to "6 с").forEach { (ms, label) ->
+                listOf(800L to "0,8 с", 1200L to "1,2 с", 2500L to "2,5 с", 4000L to "4 с").forEach { (ms, label) ->
                     FilterChip(selected = vm.vWait == ms, onClick = { vm.setWait(ms) }, label = { Text(label) })
                 }
             }

@@ -284,8 +284,8 @@ class SpeechListener(private val ctx: Context) {
             if (ar.recordingState != AudioRecord.RECORDSTATE_RECORDING) { // mic busy (call, another app)
                 micRunning = false
                 runCatching { ar.stop() }; runCatching { agc?.release() }; runCatching { ns?.release() }; ar.release()
-                return false
-            }
+                false
+            } else {
             micThread = thread(name = "tp-mic") {
                 val buf = ShortArray(RATE / 20) // 50 ms
                 var gain = 3f
@@ -334,6 +334,7 @@ class SpeechListener(private val ctx: Context) {
                 }
             }
             true
+            }
         }
     } catch (_: Exception) { false }
 
